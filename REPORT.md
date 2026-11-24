@@ -9,7 +9,7 @@ Date: 2026-11-24 · Claude Code (Opus 5.5) + Antigravity CLI 1.5.16 (gemini-4-ne
 2. **Code reading does not save tokens.** Claude Code already relies on Grep and targeted reads. On codebase tasks, delegating vs. working solo stayed within random variance (±20%), so coding tasks stay on Opus.
 3. **Rule wording decides the outcome.** With the same tools, v1 rules cost 17% more (Claude re-read the files itself after asking Gemini); v2 rules caused Claude not to delegate at all. Only v3 ("always pass document paths to Gemini and do not re-read them") produced real savings.
 4. **Trade-off: slower.** Delegated tasks took 1.5–3× as long as solo runs (Gemini needed 1–2 minutes to read PDFs) and used Antigravity quota (not measured in this experiment).
-5. **Writing tasks:** When the full text must be returned in the reply, delegation does not save tokens (Claude still has to output the entire text) and can only improve prose style. Whether the writing is better is pending blind review (see [experiment/blind/](experiment/blind/)).
+5. **Writing tasks:** When the full text must be returned in the reply, delegation does not save tokens (Claude still has to output the entire text) and can only improve prose style. A blind review did not show better prose either: the reviewer preferred the Gemini-assisted answer for E3 and the Claude-solo answer for R3, a 1–1 split (see [experiment/blind/](experiment/blind/)).
 
 ## Experimental design
 
@@ -69,7 +69,7 @@ R1/R2/R3 data from rounds 1 and 2 are **invalid**: poppler was not installed on 
 - Only the Claude side was measured; Gemini quota usage is not included.
 - Two re-runs were stopped shortly after starting (once because the rules had not been written in, once after finding PDFs could not be read). The aborted runs may have incurred small unlogged costs; total spend is still estimated to be under $8.
 - Only 7 task types and PDFs ≤75 pages were tested. Larger inputs (hundreds of pages or large logs) should save more in theory, but were not tested.
-- Blind readability scoring has not been done yet.
+- The blind readability review had one reviewer and two pairs (E3, R3). The R3 pair came from round 1, when neither condition could actually read the PDFs, so both answers lean on the model's prior knowledge.
 
 ## How to reproduce
 
