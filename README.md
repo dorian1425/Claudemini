@@ -66,6 +66,46 @@ The installer is additive: existing `~/.claude/CLAUDE.md`, `~/.gemini/GEMINI.md`
 
 The first time the desktop app invokes `ask-claude`, it prompts you to approve the command. Choose "Always allow".
 
+## When quota runs out
+
+Claudemini keeps working when one side hits its usage limit:
+
+| Situation | What happens |
+|---|---|
+| Gemini is out (Claude Code is driving) | `ask-gemini` reports a quota error; Claude does the delegated work itself and stops calling Gemini for the session. |
+| Claude is out (Gemini is driving) | `ask-claude` exits with code 4; Gemini does the task itself. |
+| Both are out | Run the task with `claudemini`. It falls back to Claude inside Antigravity, then to the Gemini API with your own key. |
+
+`claudemini` runs a task on the first AI that still has quota:
+
+1. Claude Code (Opus), on your Claude plan
+2. Antigravity Gemini (`gemini-4-neon-high`)
+3. Claude inside Antigravity (`claude-opus-5-5-high`), on Antigravity's Claude quota
+4. Gemini through the Google AI Studio API, on your API key, which may be billed
+
+```bash
+claudemini "summarize the PDFs in ./papers, 5 bullets each"   # headless, read-only
+claudemini --write --dir ~/project "fix the failing test"      # may edit files
+claudemini --prefer gemini "..."                               # try Gemini first
+claudemini chat                                                # interactive, on the first AI that answers
+claudemini status                                              # what is out of quota right now
+```
+
+A backend that reports a usage limit is skipped for 30 minutes (`CLAUDEMINI_COOLDOWN_MIN`); `claudemini reset` clears that.
+Other failures, such as a login error, also fall through to the next backend, but without a cooldown.
+Workers started by `claudemini` cannot call `ask-claude` or `claudemini` again, so there are no loops.
+
+The API step needs a key from [Google AI Studio](https://aistudio.google.com/api-keys).
+Store it in the macOS Keychain; you will be prompted, and nothing is echoed or written to disk in plain text:
+
+```bash
+security add-generic-password -a "$USER" -s claudemini-gemini-api-key -w
+```
+
+`$GEMINI_API_KEY`, if set, takes precedence. The key is passed only to the API step, never to Claude or to the signed-in Antigravity runs.
+
+The chat apps cannot switch their own model. When Gemini runs out in the Antigravity app, pick Claude in its model menu to use Antigravity's Claude quota.
+
 ## Repository layout
 
 | Path | Contents |
@@ -75,6 +115,7 @@ The first time the desktop app invokes `ask-claude`, it prompts you to approve t
 | `gemini/skills/ask-claude/` | Skill for Gemini to invoke Claude |
 | `gemini/settings.json` | Allowlists only `ask-claude` in agy unattended mode |
 | `bin/ask-claude` | Gemini → Claude bridge command (including loop guards) |
+| `bin/claudemini` | Quota fallback: runs a task on the first AI that still has quota |
 | `patches/gemini-mcp-tool-pr108.diff` | Patch so gemini-mcp-tool forwards `--model` to agy |
 | `experiment/` | Token-savings A/B experiment: tasks, rubrics, runner script, and raw answers |
 | `REPORT.md` | Experiment report |
@@ -94,7 +135,7 @@ The first time the desktop app invokes `ask-claude`, it prompts you to approve t
 
 ```bash
 claude mcp remove gemini-cli -s user
-rm -rf ~/.claudemini ~/.local/bin/ask-claude ~/.gemini/config/skills/ask-claude
+rm -rf ~/.claudemini ~/.local/bin/ask-claude ~/.local/bin/claudemini ~/.gemini/config/skills/ask-claude
 ```
 
 Then manually remove the "# Delegating to Gemini" section from `~/.claude/CLAUDE.md` and the "## Working with Claude" section from `~/.gemini/GEMINI.md`.

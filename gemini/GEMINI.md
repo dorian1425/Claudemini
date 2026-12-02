@@ -13,6 +13,8 @@ wrong.
   objections to give the corrected answer; you need not list them one by one.
 - If you were started by Claude (`ask-claude` refuses with exit code 3), never
   call Claude back. Do the work yourself and answer briefly.
+- If Claude is out of quota (`ask-claude` exits with code 4), take over: do
+  the work yourself so the user's task does not stop.
 
 ## Writing for the user
 

@@ -1,0 +1,386 @@
+#!/usr/bin/env python3
+"""claudemini — run a task on whichever AI still has quota, so work does not stop.
+
+Fallback chain (default, --prefer claude):
+
+  claude      Claude Code (claude -p, Opus)              your Claude plan
+  gemini      Antigravity Gemini (agy, gemini-4-neon-high) your Antigravity quota
+  agy-claude  Claude inside Antigravity (agy, Claude Opus) Antigravity's Claude quota
+  api         Gemini via Google AI Studio (agy + API key)  your API key (may be billed)
+
+--prefer gemini swaps the first two. When a backend reports a usage or rate
+limit, it is skipped for CLAUDEMINI_COOLDOWN_MIN minutes (default 30). Any
+other failure also falls through to the next backend, without a cooldown.
+
+Usage:
+  claudemini [options] "task"        run a task headless, print the answer
+  echo "task" | claudemini [options]
+  claudemini chat [--prefer ...]     open an interactive session on the first
+                                     backend that answers a short probe
+  claudemini status                  show cooldowns, binaries and the API key
+  claudemini reset [backend]         clear cooldowns
+
+Options:
+  --prefer claude|gemini   which backend to try first (default: claude)
+  --only B[,B...]          only try these backends, in chain order
+  --write                  allow file edits in the working directory
+                           (default: read-only)
+  --dir PATH               working directory (default: current directory)
+  --system TEXT            extra instructions for the worker
+  --timeout SECONDS        per-backend time limit (default: none)
+
+Exit codes: 0 answered, 2 usage error, 3 refused (loop guard),
+5 every backend was out of quota or failed.
+
+API key: read from $GEMINI_API_KEY, else from the macOS Keychain item
+"claudemini-gemini-api-key". Store it (you will be prompted; it is not echoed):
+  security add-generic-password -a "$USER" -s claudemini-gemini-api-key -w
+
+Testing: CLAUDEMINI_FAKE="claude=quota,gemini=error" makes those backends
+fail without running them.
+"""
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HOME = Path.home()
+STATE = Path(os.environ.get("CLAUDEMINI_STATE", HOME / ".claudemini" / "quota"))
+COOLDOWN_MIN = float(os.environ.get("CLAUDEMINI_COOLDOWN_MIN", "30"))
+GEMINI_MODEL = os.environ.get("CLAUDEMINI_GEMINI_MODEL", "gemini-4-neon-high")
+AGY_CLAUDE_MODEL = os.environ.get("CLAUDEMINI_AGY_CLAUDE_MODEL", "claude-opus-5-5-high")
+API_MODEL = os.environ.get("CLAUDEMINI_API_MODEL", "gemini-4-neon-high")
+KEYCHAIN_SERVICE = "claudemini-gemini-api-key"
+READ_ONLY = ("Read-only task: do not create, modify or delete any files, and do "
+             "not run commands that change system state.")
+
+BACKENDS = ["claude", "gemini", "agy-claude", "api"]
+LABELS = {
+    "claude": "Claude Code (Opus)",
+    "gemini": f"Antigravity Gemini ({GEMINI_MODEL})",
+    "agy-claude": f"Antigravity Claude ({AGY_CLAUDE_MODEL})",
+    "api": f"Google AI Studio API ({API_MODEL})",
+}
+
+# Only applied to runs that already failed, so an answer that merely talks
+# about rate limits is never mistaken for one.
+QUOTA_RE = re.compile(
+    r"usage limit|hit your (?:\w+ )*limit|rate[ _-]?limit|out of (?:extra )?usage"
+    r"|RESOURCE_EXHAUSTED|\b429\b|out of quota|quota (?:exceeded|exhausted|reached)"
+    r"|exceeded your (?:current )?quota|insufficient (?:credits|quota)"
+    r"|credits? (?:exhausted|depleted)|exhausted your (?:\w+ )?(?:capacity|quota)"
+    r"|quota will reset",
+    re.I,
+)
+
+
+def note(msg):
+    print(f"[claudemini] {msg}", file=sys.stderr, flush=True)
+
+
+def which(name, fallback=None):
+    found = shutil.which(name)
+    if found:
+        return found
+    if fallback and Path(fallback).exists():
+        return str(fallback)
+    return None
+
+
+CLAUDE_BIN = which("claude")
+AGY_BIN = which("agy", HOME / ".local" / "bin" / "agy")
+
+
+# ---------- cooldown state ----------
+
+def cooldown_left(backend):
+    f = STATE / backend
+    try:
+        data = json.loads(f.read_text())
+    except (OSError, ValueError):
+        return 0, ""
+    left = data.get("until", 0) - time.time()
+    if left <= 0:
+        f.unlink(missing_ok=True)
+        return 0, ""
+    return left, data.get("reason", "")
+
+
+def mark_quota(backend, reason):
+    STATE.mkdir(parents=True, exist_ok=True)
+    (STATE / backend).write_text(json.dumps({
+        "until": time.time() + COOLDOWN_MIN * 60,
+        "reason": reason[:300],
+    }))
+
+
+def clear(backend=None):
+    for b in [backend] if backend else BACKENDS:
+        (STATE / b).unlink(missing_ok=True)
+
+
+# ---------- API key ----------
+
+def api_key():
+    key = os.environ.get("GEMINI_API_KEY")
+    if key:
+        return key
+    if shutil.which("security"):
+        r = subprocess.run(
+            ["security", "find-generic-password", "-s", KEYCHAIN_SERVICE, "-w"],
+            capture_output=True, text=True)
+        if r.returncode == 0 and r.stdout.strip():
+            return r.stdout.strip()
+    return None
+
+
+# ---------- backends ----------
+
+def base_env(worker=True):
+    env = dict(os.environ)
+    for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
+        env.pop(k, None)  # never leak the key into Claude or signed-in agy runs
+    if worker:
+        # Loop guard: workers must not call ask-claude or claudemini again.
+        env["GEMINI_DELEGATED"] = "1"
+        env["ASK_CLAUDE_ACTIVE"] = "1"
+        env["CLAUDEMINI_ACTIVE"] = "1"
+    else:
+        for k in ("GEMINI_DELEGATED", "ASK_CLAUDE_ACTIVE", "CLAUDEMINI_ACTIVE"):
+            env.pop(k, None)
+    return env
+
+
+def classify(failed_text):
+    return "quota" if QUOTA_RE.search(failed_text or "") else "error"
+
+
+def run_cmd(cmd, cwd, env, timeout):
+    try:
+        r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True,
+                           timeout=timeout, stdin=subprocess.DEVNULL)
+        return r.returncode, r.stdout, r.stderr
+    except subprocess.TimeoutExpired:
+        return 124, "", f"timed out after {timeout}s"
+
+
+def run_claude(task, opts):
+    if not CLAUDE_BIN:
+        return "unavailable", "", "claude not found on PATH"
+    perms = (["--permission-mode", "acceptEdits"] if opts["write"] else
+             ["--permission-mode", "default", "--disallowedTools", "Edit", "Write", "NotebookEdit"])
+    cmd = [CLAUDE_BIN, "-p", task, "--model", "opus", *perms,
+           "--strict-mcp-config", "--output-format", "json"]
+    if opts["system"]:
+        cmd += ["--append-system-prompt", opts["system"]]
+    rc, out, err = run_cmd(cmd, opts["dir"], base_env(), opts["timeout"])
+    try:
+        data = json.loads(out)
+    except ValueError:
+        data = {}
+    text = data.get("result") or ""
+    if rc == 0 and data and not data.get("is_error"):
+        return "ok", text, ""
+    detail = " ".join(x for x in (text, err.strip(), out.strip() if not data else "") if x)
+    return classify(detail), "", detail or f"exit {rc}"
+
+
+def run_agy(task, opts, model, api=False):
+    if not AGY_BIN:
+        return "unavailable", "", "agy not found"
+    env = base_env()
+    cmd = [AGY_BIN, "-p", agy_prompt(task, opts), "--model", model, "--output-format", "json"]
+    if opts["write"]:
+        cmd += ["--mode", "accept-edits"]
+    if opts["timeout"]:
+        cmd += ["--print-timeout", f"{int(opts['timeout'])}s"]
+    if api:
+        key = api_key()
+        if not key:
+            return "unavailable", "", (f"no API key (store one with: security add-generic-password "
+                                       f"-a \"$USER\" -s {KEYCHAIN_SERVICE} -w)")
+        env["GEMINI_API_KEY"] = key
+        cmd += ["--settings", json.dumps({"modelProvider": "gemini"})]
+    rc, out, err = run_cmd(cmd, opts["dir"], env, opts["timeout"] and opts["timeout"] + 30)
+    try:
+        data = json.loads(out)
+    except ValueError:
+        data = {}
+    if rc == 0 and data.get("status") == "SUCCESS":
+        return "ok", data.get("response", ""), ""
+    detail = " ".join(x for x in (data.get("error", ""), err.strip(),
+                                  out.strip() if not data else "") if x)
+    return classify(detail), "", detail or f"exit {rc}"
+
+
+def agy_prompt(task, opts):
+    parts = [opts["system"]] if opts["system"] else []
+    parts.append(task)
+    if not opts["write"]:
+        parts.append(READ_ONLY)
+    return "\n\n".join(parts)
+
+
+def run_backend(name, task, opts):
+    fake = dict(p.split("=", 1) for p in os.environ.get("CLAUDEMINI_FAKE", "").split(",") if "=" in p)
+    if name in fake:
+        kind = fake[name]
+        return (kind if kind in ("quota", "error", "unavailable") else "error"), "", f"simulated {kind}"
+    if name == "claude":
+        return run_claude(task, opts)
+    if name == "gemini":
+        return run_agy(task, opts, GEMINI_MODEL)
+    if name == "agy-claude":
+        return run_agy(task, opts, AGY_CLAUDE_MODEL)
+    return run_agy(task, opts, API_MODEL, api=True)
+
+
+# ---------- chain ----------
+
+def chain(prefer, only):
+    order = list(BACKENDS)
+    if prefer == "gemini":
+        order[0], order[1] = order[1], order[0]
+    if only:
+        order = [b for b in order if b in only]
+    return order
+
+
+def plan(order):
+    """Backends not in cooldown first; if all are cooling down, try them all anyway."""
+    ready = [b for b in order if cooldown_left(b)[0] <= 0]
+    for b in order:
+        left, reason = cooldown_left(b)
+        if left > 0:
+            note(f"skip {b}: out of quota recently ({int(left // 60) + 1} min cooldown left)")
+    if not ready:
+        note("every backend is cooling down; trying them all again")
+        return order
+    return ready
+
+
+def run_task(task, opts):
+    tried = []
+    for b in plan(chain(opts["prefer"], opts["only"])):
+        note(f"trying {b}: {LABELS[b]}")
+        status, text, detail = run_backend(b, task, opts)
+        if status == "ok":
+            if tried:
+                note(f"answered by {b} after: " + "; ".join(tried))
+            else:
+                note(f"answered by {b}")
+            sys.stdout.write(text if text.endswith("\n") else text + "\n")
+            return 0
+        if status == "quota":
+            mark_quota(b, detail)
+            tried.append(f"{b} out of quota")
+        else:
+            tried.append(f"{b} {status}")
+        note(f"{b} {'is out of quota' if status == 'quota' else status}: {detail[:200]}")
+        if opts["write"]:
+            note("note: the failed run may have left partial edits; the next backend continues from them")
+    note("no backend could answer: " + "; ".join(tried))
+    return 5
+
+
+def chat(opts):
+    for b in plan(chain(opts["prefer"], opts["only"])):
+        if not opts["probe"]:
+            status, detail = "ok", ""
+        else:
+            note(f"probing {b}: {LABELS[b]}")
+            status, _, detail = run_backend(b, "Reply with just: ok", dict(opts, write=False, system=""))
+        if status != "ok":
+            if status == "quota":
+                mark_quota(b, detail)
+            note(f"{b} {status}: {detail[:160]}")
+            continue
+        env = base_env(worker=False)
+        if b == "claude":
+            cmd = [CLAUDE_BIN, "--model", "opus"]
+        elif b == "api":
+            env["GEMINI_API_KEY"] = api_key() or ""
+            cmd = [AGY_BIN, "--model", API_MODEL, "--settings", json.dumps({"modelProvider": "gemini"})]
+        else:
+            cmd = [AGY_BIN, "--model", GEMINI_MODEL if b == "gemini" else AGY_CLAUDE_MODEL]
+        note(f"opening an interactive session on {b}: {LABELS[b]}")
+        os.chdir(opts["dir"])
+        os.execvpe(cmd[0], cmd, env)
+    note("no backend is available right now")
+    return 5
+
+
+def status():
+    print(f"cooldown: {COOLDOWN_MIN:g} min   state: {STATE}")
+    for b in BACKENDS:
+        left, reason = cooldown_left(b)
+        state = f"OUT OF QUOTA, {int(left // 60) + 1} min left — {reason[:80]}" if left > 0 else "ready"
+        print(f"  {b:<11} {LABELS[b]:<42} {state}")
+    print(f"  claude binary: {CLAUDE_BIN or 'NOT FOUND'}")
+    print(f"  agy binary:    {AGY_BIN or 'NOT FOUND'}")
+    print(f"  API key:       {'set' if api_key() else 'not set'}")
+    return 0
+
+
+def parse(argv):
+    opts = {"prefer": "claude", "only": None, "write": False, "dir": os.getcwd(),
+            "system": "", "timeout": None, "probe": True}
+    rest = []
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help"):
+            print(__doc__.strip())
+            sys.exit(0)
+        if a == "--prefer":
+            opts["prefer"] = argv[i + 1]; i += 2
+        elif a == "--only":
+            opts["only"] = set(argv[i + 1].split(",")); i += 2
+        elif a == "--write":
+            opts["write"] = True; i += 1
+        elif a == "--dir":
+            opts["dir"] = os.path.abspath(argv[i + 1]); i += 2
+        elif a == "--system":
+            opts["system"] = argv[i + 1]; i += 2
+        elif a == "--timeout":
+            opts["timeout"] = float(argv[i + 1]); i += 2
+        elif a == "--no-probe":
+            opts["probe"] = False; i += 1
+        elif a == "--":
+            rest += argv[i + 1:]; break
+        else:
+            rest.append(a); i += 1
+    if opts["prefer"] not in ("claude", "gemini"):
+        sys.exit("claudemini: --prefer must be claude or gemini")
+    if opts["only"] and not opts["only"] <= set(BACKENDS):
+        sys.exit(f"claudemini: --only takes {','.join(BACKENDS)}")
+    return opts, rest
+
+
+def main(argv):
+    if argv[:1] == ["status"]:
+        return status()
+    if argv[:1] == ["reset"]:
+        clear(argv[1] if len(argv) > 1 else None)
+        return status()
+    if os.environ.get("CLAUDEMINI_ACTIVE") == "1":
+        note("refused: this run was started by claudemini; do the task yourself")
+        return 3
+    is_chat = argv[:1] == ["chat"]
+    opts, rest = parse(argv[1:] if is_chat else argv)
+    if is_chat:
+        return chat(opts)
+    task = " ".join(rest) if rest else ("" if sys.stdin.isatty() else sys.stdin.read())
+    if not task.strip():
+        print(__doc__.strip(), file=sys.stderr)
+        return 2
+    return run_task(task, opts)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

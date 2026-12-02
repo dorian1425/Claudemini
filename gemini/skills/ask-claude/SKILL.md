@@ -62,4 +62,7 @@ changes what the user should believe or do.
 
 - If `ask-claude` exits with code 3, you were started by Claude: do the task
   yourself and do not call Claude.
+- If `ask-claude` exits with code 4, Claude is out of quota (or failing). Do
+  the task yourself, tell the user in one short line that Claude was
+  unavailable, and do not call `ask-claude` again for this request.
 - Never call `ask-claude` more than twice for the same user request.

@@ -46,9 +46,10 @@ else
   run "sed 's/gemini-4-neon-high/$MODEL/g' \"$REPO/claude/CLAUDE.md\" >> \"$HOME/.claude/CLAUDE.md\""
 fi
 
-say "4/5 ask-claude command + Gemini rules + permission"
+say "4/5 ask-claude + claudemini commands, Gemini rules, permission"
 run "mkdir -p \"$BIN\" \"$GEM_SKILLS/ask-claude\" \"$HOME/.gemini/antigravity-cli\""
 run "install -m 755 \"$REPO/bin/ask-claude\" \"$BIN/ask-claude\""
+run "install -m 755 \"$REPO/bin/claudemini\" \"$BIN/claudemini\""
 run "sed 's|__ASK_CLAUDE__|$BIN/ask-claude|g' \"$REPO/gemini/skills/ask-claude/SKILL.md\" > \"$GEM_SKILLS/ask-claude/SKILL.md\""
 if [ -f "$HOME/.gemini/GEMINI.md" ] && grep -q "## Working with Claude" "$HOME/.gemini/GEMINI.md"; then
   echo "    GEMINI.md already has the rules, skipped"
@@ -70,3 +71,7 @@ run "rc=0; GEMINI_DELEGATED=1 \"$BIN/ask-claude\" hi >/dev/null 2>&1 || rc=\$?; 
 echo
 echo "Done. Open a NEW Claude Code session and try: 'use gemini to summarize this directory'"
 echo "In agy or the Antigravity app, try: 'ask Claude to review …'"
+echo
+echo "Quota fallback: run 'claudemini status'. To enable the last fallback (Google AI Studio API),"
+echo "store your key in the Keychain (you will be prompted; nothing is echoed):"
+echo "  security add-generic-password -a \"\$USER\" -s claudemini-gemini-api-key -w"

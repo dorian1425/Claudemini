@@ -20,7 +20,9 @@ targeted Grep/Read is already cheap — keep that in Opus.
   read — that pays twice. Spot-check only the one or two facts your answer
   depends on, with a targeted Grep or a small Read range, never the whole file.
 - If Gemini fails (quota, auth, timeout, "couldn't read the file"), say so in
-  one line and do the task yourself. Do not retry more than once.
+  one line and do the task yourself. Do not retry more than once. If the error
+  is a usage limit (`RESOURCE_EXHAUSTED`, 429, "quota"), do not call
+  `ask-gemini` again in this session: you take over the delegated work.
 
 ## Delegate to Gemini (saves tokens)
 

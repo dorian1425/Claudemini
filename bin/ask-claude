@@ -9,6 +9,9 @@
 #   --write   allow Claude to edit files inside the working directory
 #             (default: read-only — Claude can read/search but not change files)
 #   --dir     working directory for Claude (default: current directory)
+#
+# Exit codes: 0 done; 3 refused (loop guard); 4 Claude is out of quota or
+# failing — the caller (Gemini) should do the task itself.
 
 set -euo pipefail
 
@@ -25,7 +28,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --write) WRITE=1; shift ;;
     --dir) WORKDIR="$2"; shift 2 ;;
-    -h|--help) sed -n 2,12p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,14p "$0"; exit 0 ;;
     --) shift; break ;;
     *) break ;;
   esac
@@ -67,19 +70,19 @@ Anything you could not check or finish. Write "None." if nothing.
 Keep it terse — Gemini will rewrite this for the human in its own words.
 EOF
 
-if [ "$WRITE" = "1" ]; then
-  # Edits inside the working directory are auto-approved; other commands that
-  # need approval are denied (there is no human to ask in print mode).
-  PERMS=(--permission-mode acceptEdits)
-else
-  PERMS=(--permission-mode default --disallowedTools Edit Write NotebookEdit)
-fi
+# Run Claude Code through claudemini, which detects usage limits and remembers
+# them. With --write, edits inside the working directory are auto-approved;
+# other commands that need approval are denied (no human to ask).
+CM="$(dirname "$0")/claudemini"
+[ -x "$CM" ] || CM="$(command -v claudemini)" || { echo "ask-claude: claudemini not found" >&2; exit 2; }
+ARGS=(--only claude --dir "$WORKDIR" --system "$CONTRACT")
+[ "$WRITE" = "1" ] && ARGS+=(--write)
 
-cd "$WORKDIR"
-export ASK_CLAUDE_ACTIVE=1
-exec claude -p "$TASK" \
-  --model opus \
-  "${PERMS[@]}" \
-  --strict-mcp-config \
-  --append-system-prompt "$CONTRACT" \
-  --output-format text
+rc=0
+"$CM" "${ARGS[@]}" -- "$TASK" || rc=$?
+if [ "$rc" = "5" ]; then
+  # Claude is out of quota (or failing): the other side takes over.
+  echo "ask-claude: Claude is unavailable right now (usage limit or error, see above). Do this task yourself; do not call ask-claude again for this request." >&2
+  exit 4
+fi
+exit "$rc"
