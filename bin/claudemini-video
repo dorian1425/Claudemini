@@ -1,0 +1,656 @@
+#!/usr/bin/env python3
+"""claudemini-video — checks and records for the AI video workflow.
+
+  new DIR [--title T] [--lang en|zh]
+        Create the project layout: brief.md, script.md, LICENSES.md,
+        CHANGELOG.md, assets/ scenes/ renders/ edit/.
+  lint SCRIPT...
+        Static review of scene scripts against the checklist.
+  time SCRIPT [--frame N] [--shot-frames A-B] [--aspect 16x9|9x16]
+              [--quality preview|final] [--no-repro]
+        Render one frame headless, time it, estimate the whole shot, and
+        render it again to check the pixels are identical.
+  measure VIDEO [--threshold 0.3] [--json] [--save-targets PROJECT]
+        Shot count, shot lengths, frame rate, colour, loudness.
+  check VIDEO --aspect 16x9|9x16 [--project DIR]
+        Delivery spec (H.264/MP4/yuv420p, size, -14 LUFS, cover image),
+        stage 2 targets and the license list. Exits 1 on any failure.
+  version PROJECT
+        Create and print the next renders/vN folder (never overwrite).
+  log PROJECT "what changed" [--version vN] [--cost X] [--approved-by NAME]
+        Add one line to CHANGELOG.md.
+
+Scene scripts follow this convention (see the video-coder skill):
+  blender -b --factory-startup --python scenes/shot01.py -- \\
+    --aspect 16x9 --quality preview --frames 1-120 --out renders/v1/shot01/
+"""
+
+import argparse
+import ast
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+SIZES = {"16x9": (1920, 1080), "9x16": (1080, 1920)}
+TARGET_LUFS = -14.0
+
+# ---------------------------------------------------------------- templates
+
+TEMPLATES = {
+    "en": {
+        "brief.md": """# Brief: {title}
+
+| Field | Value |
+|---|---|
+| Purpose |  |
+| Platforms |  |
+| Aspect ratios | 16:9, 9:16 |
+| Duration |  |
+| Audience |  |
+| Deadline |  |
+| Budget cap |  |
+
+Approved by the author: (date)
+
+## Reference films
+
+## Targets
+
+`claudemini-video measure REFERENCE.mp4 --save-targets .` writes them to `targets.json`.
+""",
+        "script.md": """# Script: {title}
+
+| # | Time | Picture | Camera move | Caption | Sound | 16:9 framing | 9:16 framing |
+|---|---|---|---|---|---|---|---|
+| 1 | 0:00–0:03 |  |  |  |  |  |  |
+""",
+        "LICENSES.md": """# Licenses: {title}
+
+Fill every cell before delivery. Write "none" where nothing applies.
+
+| Item | Source | License | Attribution needed |
+|---|---|---|---|
+| Characters |  |  |  |
+| Music |  |  |  |
+| Fonts |  |  |  |
+| Maps / data |  |  |  |
+| Other assets |  |  |  |
+""",
+        "CHANGELOG.md": """# Changelog: {title}
+
+| Date | Version | What changed | Cost | Approved by |
+|---|---|---|---|---|
+""",
+    },
+    "zh": {
+        "brief.md": """# 需求单：{title}
+
+| 项目 | 内容 |
+|---|---|
+| 目的 |  |
+| 平台 |  |
+| 画幅 | 16:9、9:16 |
+| 时长 |  |
+| 受众 |  |
+| 截止日期 |  |
+| 预算上限 |  |
+
+作者确认：（日期）
+
+## 参考片
+
+## 目标数字
+
+运行 `claudemini-video measure 参考片.mp4 --save-targets .`，结果写入 `targets.json`。
+""",
+        "script.md": """# 脚本：{title}
+
+| # | 时间 | 画面 | 镜头运动 | 字幕 | 声音 | 横屏取景 | 竖屏取景 |
+|---|---|---|---|---|---|---|---|
+| 1 | 0:00–0:03 |  |  |  |  |  |  |
+""",
+        "LICENSES.md": """# 版权清单：{title}
+
+交付前每一格都要填，不涉及的写"无"。
+
+| 项目 | 来源 | 许可 | 要不要署名 |
+|---|---|---|---|
+| 角色形象 |  |  |  |
+| 音乐 |  |  |  |
+| 字体 |  |  |  |
+| 地图 / 数据 |  |  |  |
+| 其他素材 |  |  |  |
+""",
+        "CHANGELOG.md": """# 版本记录：{title}
+
+| 日期 | 版本 | 改了什么 | 花费 | 谁批准 |
+|---|---|---|---|---|
+""",
+    },
+}
+DIRS = ["assets", "scenes", "renders", "edit"]
+
+
+def table_rows(text):
+    """Data rows of the first Markdown table, as lists of stripped cells."""
+    rows, seen_sep = [], False
+    for line in text.splitlines():
+        s = line.strip()
+        if not s.startswith("|"):
+            if seen_sep and rows:
+                break
+            continue
+        cells = [c.strip() for c in s.strip("|").split("|")]
+        if all(re.fullmatch(r":?-{3,}:?", c) for c in cells):
+            seen_sep = True
+            continue
+        if seen_sep:
+            rows.append(cells)
+    return rows
+
+
+def cmd_new(a):
+    root = Path(a.dir)
+    title = a.title or root.name
+    root.mkdir(parents=True, exist_ok=True)
+    for d in DIRS:
+        (root / d).mkdir(exist_ok=True)
+    for name, body in TEMPLATES[a.lang].items():
+        f = root / name
+        if f.exists():
+            print(f"  kept     {f} (already exists)")
+        else:
+            f.write_text(body.format(title=title))
+            print(f"  created  {f}")
+    print(f"Project ready: {root.resolve()}")
+    return 0
+
+
+def cmd_version(a):
+    renders = Path(a.project) / "renders"
+    renders.mkdir(parents=True, exist_ok=True)
+    nums = [int(m.group(1)) for p in renders.iterdir()
+            if p.is_dir() and (m := re.fullmatch(r"v(\d+)", p.name))]
+    new = renders / f"v{max(nums, default=0) + 1}"
+    new.mkdir()
+    print(new)
+    return 0
+
+
+def cmd_log(a):
+    f = Path(a.project) / "CHANGELOG.md"
+    if not f.exists():
+        sys.exit(f"claudemini-video: {f} not found (run `claudemini-video new` first)")
+    esc = lambda s: str(s).replace("|", "\\|").replace("\n", " ")
+    row = "| " + " | ".join(esc(x) for x in (
+        dt.date.today().isoformat(), a.version or "", a.what, a.cost, a.approved_by)) + " |\n"
+    text = f.read_text()
+    f.write_text(text + ("" if text.endswith("\n") else "\n") + row)
+    print(f"logged: {row.strip()}")
+    return 0
+
+# ---------------------------------------------------------------- lint
+
+NET_MODULES = {"urllib", "urllib2", "urllib3", "requests", "http", "httpx", "socket",
+               "ftplib", "smtplib", "webbrowser", "aiohttp"}
+DELETE_CALLS = {"os.remove", "os.unlink", "os.rmdir", "os.removedirs", "shutil.rmtree",
+                "shutil.move"}
+SHELL_CALLS = {"os.system", "os.popen"}
+ASSET_CALLS = ("images.load", "fonts.load", "sounds.load", "libraries.load", "movieclips.load",
+               "bpy.ops.import_", "bpy.ops.wm.append", "bpy.ops.wm.link")
+GUI_PATTERNS = ("context.window", "context.screen", "context.area", "context.region",
+                "bpy.ops.screen.", "bpy.ops.view3d.", "bpy.ops.wm.window")
+ABS_PATH = re.compile(r"^(/Users/|/home/|/Volumes/|/private/|/tmp/|/opt/|/Applications/"
+                      r"|~[/\\]|[A-Za-z]:[\\/])")
+OK_NUMBERS = {0, 1, 2, -1, 0.5, 100}
+SCENE_DUP = ("bpy.data.scenes.new", "bpy.ops.scene.new")
+
+
+def dotted(node):
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+    elif isinstance(node, ast.Call):
+        parts.append(dotted(node.func) + "()")
+    return ".".join(reversed(parts))
+
+
+def lint_file(path):
+    src = Path(path).read_text()
+    try:
+        tree = ast.parse(src)
+    except SyntaxError as e:
+        return [("1 headless", "FAIL", f"syntax error line {e.lineno}: {e.msg}")]
+    doc = ast.get_docstring(tree) or ""
+    docnode = tree.body[0] if doc else None
+
+    calls = []      # (dotted name, line, node)
+    imports = set()
+    from_random = set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Call):
+            calls.append((dotted(n.func), n.lineno, n))
+        elif isinstance(n, ast.Import):
+            imports |= {x.name.split(".")[0] for x in n.names}
+        elif isinstance(n, ast.ImportFrom) and n.module:
+            imports.add(n.module.split(".")[0])
+            if n.module == "random":
+                from_random |= {x.asname or x.name for x in n.names}
+    strings = [(n.value, n.lineno) for n in ast.walk(tree)
+               if isinstance(n, ast.Constant) and isinstance(n.value, str)
+               and (docnode is None or n is not docnode.value)]
+    out = []
+
+    # 1 headless + CLI convention
+    gui = [f"line {i + 1}" for i, l in enumerate(src.splitlines())
+           if any(p in l for p in GUI_PATTERNS)]
+    missing = [f for f in ("--aspect", "--quality", "--frames", "--out") if f not in src]
+    if gui:
+        out.append(("1 headless", "FAIL", "uses the UI (" + ", ".join(gui[:5]) + ")"))
+    elif missing:
+        out.append(("1 headless", "FAIL", "missing CLI convention args " + " ".join(missing)
+                    + " (`time` cannot run it)"))
+    else:
+        out.append(("1 headless", "PASS", "no UI calls; confirm by running `claudemini-video time`"))
+
+    # 2 seeds
+    problems = []
+    py_rand = [l for name, l, _ in calls
+               if (name.startswith("random.") and name not in ("random.seed", "random.Random"))
+               or name in from_random - {"seed", "Random"}]
+    py_seeded = any((name in ("random.seed", "random.Random", "Random", "seed")) and node.args
+                    for name, _, node in calls)
+    if py_rand and not py_seeded:
+        problems.append(f"random used (line {py_rand[0]}) without random.seed(SEED)")
+    np_rand = [(name, l, node) for name, l, node in calls
+               if re.match(r"(np|numpy)\.random\.", name)]
+    np_bad = [l for name, l, node in np_rand
+              if name.endswith("default_rng") and not node.args]
+    np_seeded = any(name.endswith((".seed", "default_rng")) and node.args
+                    for name, _, node in np_rand)
+    if np_bad:
+        problems.append(f"default_rng() without a seed (line {np_bad[0]})")
+    elif any(not name.endswith((".seed", "default_rng")) for name, _, _ in np_rand) and not np_seeded:
+        problems.append("numpy random used without a seed")
+    if any(name.endswith("noise.random") for name, _, _ in calls) and "seed_set" not in src:
+        problems.append("mathutils.noise.random without noise.seed_set(SEED)")
+    out.append(("2 reproducible", "FAIL" if problems else "PASS",
+                "; ".join(problems) or "every random source seeded (confirm with `time`)"))
+
+    # 3 config block + magic numbers
+    upper = 0
+    for stmt in tree.body:
+        if isinstance(stmt, (ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef)):
+            break
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else (
+            [stmt.target] if isinstance(stmt, ast.AnnAssign) else [])
+        upper += sum(1 for t in targets if isinstance(t, ast.Name) and t.id.isupper())
+    magic = []
+    for fn in [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]:
+        for n in ast.walk(fn):
+            if isinstance(n, ast.Subscript):
+                for c in ast.walk(n.slice):
+                    c._skip = True
+            if (isinstance(n, ast.Constant) and isinstance(n.value, (int, float))
+                    and not isinstance(n.value, bool) and not getattr(n, "_skip", False)
+                    and abs(n.value) not in OK_NUMBERS):
+                magic.append(n.lineno)
+    magic = sorted(set(magic))
+    if upper < 3:
+        out.append(("3 config block", "FAIL", f"only {upper} UPPER_CASE constants before the first function"))
+    elif len(magic) > 5:
+        out.append(("3 config block", "CHECK", f"{len(magic)} numbers inside functions, lines "
+                    + ", ".join(map(str, magic[:8])) + " — move tunable ones to the config block"))
+    else:
+        out.append(("3 config block", "PASS", f"{upper} constants in the config block"))
+
+    # 4 paths
+    bad = [f"line {l}: {s[:40]!r}" for s, l in strings if ABS_PATH.match(s)]
+    bad += [f"line {l}: {name}()" for name, l, _ in calls
+            if name in ("os.path.expanduser", "Path.home", "pathlib.Path.home")]
+    out.append(("4 paths", "FAIL" if bad else "PASS",
+                "; ".join(bad[:5]) or "no machine-specific paths"))
+
+    # 5 bounds
+    net = sorted(imports & NET_MODULES)
+    urlopen = [l for name, l, _ in calls if name.endswith("url_open")]
+    deletes = [f"{name} (line {l})" for name, l, _ in calls
+               if name in DELETE_CALLS or name.endswith((".unlink", ".rmdir"))]
+    shells = [f"{name} (line {l})" for name, l, _ in calls
+              if name in SHELL_CALLS or name.startswith("subprocess.")]
+    if "subprocess" in imports and not shells:
+        shells.append("imports subprocess")
+    urls = [f"line {l}" for s, l in strings if re.search(r"https?://", s)]
+    notes = ((["deletes: " + ", ".join(deletes)] if deletes else [])
+             + (["runs commands: " + ", ".join(shells)] if shells else [])
+             + (["URLs at " + ", ".join(urls)] if urls else []))
+    if net or urlopen:
+        out.append(("5 bounds", "FAIL", "; ".join(
+            ["network: " + ", ".join(net + [f"url_open line {l}" for l in urlopen])] + notes)))
+    elif notes:
+        out.append(("5 bounds", "CHECK", "read these lines: " + "; ".join(notes)))
+    else:
+        out.append(("5 bounds", "PASS", "no network, deletion or shell calls"))
+
+    # 6 aspect ratios
+    dups = [l for name, l, _ in calls if name in SCENE_DUP or name.endswith("scene.copy")]
+    if "9x16" not in src or "16x9" not in src:
+        out.append(("6 aspect ratios", "FAIL", "does not handle both --aspect 16x9 and 9x16"))
+    elif dups:
+        out.append(("6 aspect ratios", "CHECK", "creates or copies scenes (lines "
+                    + ", ".join(map(str, dups)) + ") — must be one shared scene"))
+    else:
+        out.append(("6 aspect ratios", "PASS", "one scene, aspect switch present"))
+
+    out.append(("7 performance", "CHECK", "run `claudemini-video time` and report the estimate"))
+    out.append(("8 matches script", "CHECK", "compare shot length, action, caption position with script.md"))
+
+    # 9 assets
+    loads = [f"{name} (line {l})" for name, l, _ in calls if any(p in name for p in ASSET_CALLS)]
+    out.append(("9 assets", "CHECK" if loads else "PASS",
+                ("external files loaded — each must be in LICENSES.md: " + ", ".join(loads))
+                if loads else "no external textures, fonts or models loaded"))
+
+    # 10 header
+    d = doc.lower()
+    ok = doc and ("blender" in d or "run" in d) and "out" in d
+    out.append(("10 header", "PASS" if ok else "FAIL",
+                "docstring says what, how to run, where output goes" if ok
+                else "add a header docstring: what it does, how to run it, where output goes"))
+    return out
+
+
+def cmd_lint(a):
+    failed = False
+    for p in a.scripts:
+        print(p)
+        for item, status, detail in lint_file(p):
+            failed |= status == "FAIL"
+            print(f"  {status:<5}  {item:<17} {detail}")
+    print("\nFAIL = send back to Gemini with the reason; CHECK = Claude reviews by hand.")
+    return 1 if failed else 0
+
+# ---------------------------------------------------------------- media helpers
+
+def need(tool):
+    path = shutil.which(tool)
+    if not path:
+        sys.exit(f"claudemini-video: {tool} not found (brew install {tool})")
+    return path
+
+
+def blender_bin(explicit=None):
+    for c in (explicit, os.environ.get("BLENDER"), shutil.which("blender"),
+              "/Applications/Blender.app/Contents/MacOS/Blender"):
+        if c and Path(c).exists():
+            return c
+    sys.exit("claudemini-video: Blender not found (set $BLENDER)")
+
+
+def pixel_hash(png):
+    r = subprocess.run([need("ffmpeg"), "-v", "error", "-i", str(png), "-f", "framemd5", "-"],
+                       capture_output=True, text=True)
+    lines = [l for l in r.stdout.splitlines() if l and not l.startswith("#")]
+    return lines[-1].split(",")[-1].strip() if lines else None
+
+
+def frame_range(s):
+    m = re.fullmatch(r"(\d+)-(\d+)", s or "")
+    if not m:
+        sys.exit("claudemini-video: frame range must look like 1-240")
+    return int(m.group(1)), int(m.group(2))
+
+
+def cmd_time(a):
+    blender = blender_bin(a.blender)
+    shot = frame_range(a.shot_frames) if a.shot_frames else None
+    frame = a.frame or (shot[0] if shot else 1)
+    tmp = Path(tempfile.mkdtemp(prefix="cmv-time-"))
+
+    def render(tag, last):
+        out = tmp / tag
+        cmd = [blender, "-b", "--factory-startup", "--python-exit-code", "1",
+               "--python", a.script, "--", "--aspect", a.aspect, "--quality", a.quality,
+               "--frames", f"{frame}-{last}", "--out", str(out) + "/"]
+        t0 = time.monotonic()
+        r = subprocess.run(cmd, capture_output=True, text=True)
+        return time.monotonic() - t0, r, sorted(out.glob("*.png"))
+
+    print(f"{a.script}   aspect {a.aspect}   quality {a.quality}   frame {frame}")
+    t1, r1, pngs1 = render("run1", frame)
+    if r1.returncode != 0 or not pngs1:
+        tail = "\n".join((r1.stdout + r1.stderr).strip().splitlines()[-12:])
+        print(f"  FAIL   1 headless       exit {r1.returncode}, {len(pngs1)} PNG written\n{tail}")
+        return 1
+    print(f"  PASS   1 headless       rendered frame {frame} in {t1:.1f} s (including Blender start-up)")
+    status = 0
+    per_frame, startup = t1, 0.0
+    if not a.no_repro:
+        t2, r2, pngs2 = render("run2", frame + 1)
+        same = next((p for p in pngs2 if p.name == pngs1[0].name), None)
+        if r2.returncode != 0 or same is None:
+            print(f"  FAIL   2 reproducible   second run failed (exit {r2.returncode})")
+            status = 1
+        elif pixel_hash(pngs1[0]) == pixel_hash(same):
+            print("  PASS   2 reproducible   second run gave identical pixels")
+        else:
+            print("  FAIL   2 reproducible   second run differs — unseeded randomness "
+                  "(GPU rendering can also add tiny noise)")
+            status = 1
+        if r2.returncode == 0 and len(pngs2) >= 2:
+            per_frame = max(t2 - t1, 0.05)
+            startup = max(t1 - per_frame, 0.0)
+    if shot:
+        n = shot[1] - shot[0] + 1
+        total = startup + per_frame * n
+        how = (f"≈ {per_frame:.1f} s/frame + {startup:.1f} s start-up" if startup
+               else f"≤ {per_frame:.1f} s/frame (upper bound)")
+        print(f"  EST    7 performance    {how} → frames {shot[0]}-{shot[1]} ({n}) "
+              f"≈ {total / 60:.1f} min at {a.quality} quality")
+    else:
+        print(f"  EST    7 performance    ≈ {per_frame:.1f} s/frame (pass --shot-frames A-B for a shot estimate)")
+    print(f"  output: {tmp}")
+    return status
+
+
+def probe(video):
+    r = subprocess.run([need("ffprobe"), "-v", "error", "-show_format", "-show_streams",
+                        "-of", "json", str(video)], capture_output=True, text=True)
+    if r.returncode != 0:
+        sys.exit(f"claudemini-video: cannot read {video}: {r.stderr.strip()}")
+    return json.loads(r.stdout)
+
+
+def rate(s):
+    try:
+        n, d = s.split("/")
+        return float(n) / float(d) if float(d) else 0.0
+    except (ValueError, AttributeError):
+        return 0.0
+
+
+def measure(video, threshold=0.3):
+    info = probe(video)
+    v = next((s for s in info["streams"] if s["codec_type"] == "video"), None)
+    au = next((s for s in info["streams"] if s["codec_type"] == "audio"), None)
+    if not v:
+        sys.exit(f"claudemini-video: {video} has no video stream")
+    duration = float(info["format"].get("duration") or v.get("duration") or 0)
+    m = {
+        "file": str(video), "format": info["format"].get("format_name", ""),
+        "duration_s": round(duration, 3), "codec": v.get("codec_name"),
+        "pix_fmt": v.get("pix_fmt"), "width": v.get("width"), "height": v.get("height"),
+        "fps": round(rate(v.get("avg_frame_rate")) or rate(v.get("r_frame_rate")), 3),
+        "audio": au.get("codec_name") if au else None,
+    }
+    ff = need("ffmpeg")
+    r = subprocess.run([ff, "-hide_banner", "-nostats", "-i", str(video), "-an", "-vf",
+                        f"scale=320:-2,select='gt(scene,{threshold})',showinfo", "-f", "null", "-"],
+                       capture_output=True, text=True)
+    cuts = [float(x) for x in re.findall(r"pts_time:([\d.]+)", r.stderr)]
+    bounds = [0.0] + [c for c in cuts if 0 < c < duration] + [duration]
+    lengths = [b - a for a, b in zip(bounds, bounds[1:]) if b - a > 0]
+    m.update({
+        "shots": len(lengths),
+        "avg_shot_s": round(statistics.mean(lengths), 2) if lengths else None,
+        "median_shot_s": round(statistics.median(lengths), 2) if lengths else None,
+        "min_shot_s": round(min(lengths), 2) if lengths else None,
+        "max_shot_s": round(max(lengths), 2) if lengths else None,
+        "cuts_per_min": round((len(lengths) - 1) / duration * 60, 1) if duration else None,
+    })
+    r = subprocess.run([ff, "-hide_banner", "-nostats", "-i", str(video), "-an", "-vf",
+                        "fps=1,scale=320:-2,signalstats,metadata=mode=print", "-f", "null", "-"],
+                       capture_output=True, text=True)
+    def avg(key):
+        vals = [float(x) for x in re.findall(rf"lavfi\.signalstats\.{key}=([\d.]+)", r.stderr)]
+        return round(statistics.mean(vals), 1) if vals else None
+    y, sat, hue = avg("YAVG"), avg("SATAVG"), avg("HUEAVG")
+    m.update({"brightness_pct": round(y / 255 * 100, 1) if y is not None else None,
+              "saturation": sat, "hue_deg": hue})
+    if au:
+        r = subprocess.run([ff, "-hide_banner", "-nostats", "-i", str(video), "-vn",
+                            "-af", "ebur128=peak=true", "-f", "null", "-"],
+                           capture_output=True, text=True)
+        summary = r.stderr.split("Summary:")[-1]
+        i = re.search(r"I:\s+(-?[\d.]+|-inf) LUFS", summary)
+        tp = re.search(r"True peak:\s+Peak:\s+(-?[\d.]+|-inf) dBFS", summary)
+        m["loudness_lufs"] = float(i.group(1)) if i and i.group(1) != "-inf" else None
+        m["true_peak_dbtp"] = float(tp.group(1)) if tp and tp.group(1) != "-inf" else None
+    else:
+        m["loudness_lufs"] = m["true_peak_dbtp"] = None
+    return m
+
+
+LABELS = [("duration_s", "Duration (s)"), ("width", "Width"), ("height", "Height"),
+          ("fps", "Frame rate"), ("codec", "Video codec"), ("pix_fmt", "Pixel format"),
+          ("audio", "Audio codec"), ("shots", "Shots"), ("avg_shot_s", "Average shot (s)"),
+          ("median_shot_s", "Median shot (s)"), ("min_shot_s", "Shortest shot (s)"),
+          ("max_shot_s", "Longest shot (s)"), ("cuts_per_min", "Cuts per minute"),
+          ("brightness_pct", "Brightness (%)"), ("saturation", "Saturation (0–181)"),
+          ("hue_deg", "Average hue (°)"), ("loudness_lufs", "Loudness (LUFS)"),
+          ("true_peak_dbtp", "True peak (dBTP)")]
+
+
+def cmd_measure(a):
+    m = measure(a.video, a.threshold)
+    if a.json:
+        print(json.dumps(m, indent=2, ensure_ascii=False))
+    else:
+        print(f"| {Path(a.video).name} | |\n|---|---|")
+        for k, label in LABELS:
+            print(f"| {label} | {m.get(k) if m.get(k) is not None else '—'} |")
+        print("\nCaption position and safe area cannot be measured: check them by eye.")
+    if a.save_targets:
+        keys = ("fps", "avg_shot_s", "median_shot_s", "cuts_per_min", "brightness_pct",
+                "saturation", "hue_deg", "loudness_lufs")
+        f = Path(a.save_targets) / "targets.json"
+        f.write_text(json.dumps({"reference": Path(a.video).name, **{k: m[k] for k in keys}},
+                                indent=2, ensure_ascii=False) + "\n")
+        print(f"targets saved to {f}")
+    return 0
+
+
+def cmd_check(a):
+    m = measure(a.video, a.threshold)
+    w, h = SIZES[a.aspect]
+    rows = []
+    add = lambda status, item, detail: rows.append((status, item, detail))
+    v = Path(a.video)
+    add("PASS" if v.suffix.lower() == ".mp4" and "mp4" in m["format"] else "FAIL",
+        "container", f"{v.suffix} / {m['format']}")
+    add("PASS" if m["codec"] == "h264" else "FAIL", "video codec", m["codec"])
+    add("PASS" if m["pix_fmt"] == "yuv420p" else "FAIL", "pixel format", m["pix_fmt"])
+    add("PASS" if (m["width"], m["height"]) == (w, h) else "FAIL", "resolution",
+        f"{m['width']}×{m['height']} (want {w}×{h})")
+    if m["audio"] is None:
+        add("CHECK", "audio", "no audio track — intended?")
+    else:
+        lu = m["loudness_lufs"]
+        add("PASS" if lu is not None and abs(lu - a.lufs) <= 1.0 else "FAIL", "loudness",
+            f"{lu} LUFS (want {a.lufs:g} ± 1)")
+        tp = m["true_peak_dbtp"]
+        add("PASS" if tp is not None and tp <= -1.0 else "CHECK", "true peak",
+            f"{tp} dBTP (want ≤ -1)")
+    covers = [v.with_name(v.stem + ".cover" + ext) for ext in (".png", ".jpg", ".jpeg")]
+    cover = next((c for c in covers if c.exists()), None)
+    add("PASS" if cover else "FAIL", "cover image", cover.name if cover else f"missing {covers[0].name}")
+    if a.aspect == "9x16":
+        add("CHECK", "safe area", "captions and key content inside the middle ~80% — check by eye")
+
+    if a.project:
+        p = Path(a.project)
+        t = p / "targets.json"
+        if t.exists():
+            tg = json.loads(t.read_text())
+            if tg.get("fps"):
+                add("PASS" if abs(m["fps"] - tg["fps"]) < 0.01 else "FAIL", "frame rate vs target",
+                    f"{m['fps']} vs {tg['fps']}")
+            for k, label in (("avg_shot_s", "average shot vs target"),
+                             ("cuts_per_min", "cuts per minute vs target")):
+                if tg.get(k) and m.get(k) is not None:
+                    dev = (m[k] - tg[k]) / tg[k] * 100
+                    add("PASS" if abs(dev) <= 20 else "CHECK", label,
+                        f"{m[k]} vs {tg[k]} ({dev:+.0f}%) — the author decides if off by >20%")
+        else:
+            add("CHECK", "stage 2 targets", "no targets.json — run `measure REF --save-targets`")
+        lic = p / "LICENSES.md"
+        if lic.exists():
+            empty = [r[0] or "?" for r in table_rows(lic.read_text()) if any(c == "" for c in r)]
+            add("FAIL" if empty else "PASS", "license list",
+                ("empty cells in: " + ", ".join(empty)) if empty else "every cell filled")
+        else:
+            add("FAIL", "license list", "LICENSES.md missing")
+        log = p / "CHANGELOG.md"
+        n = len(table_rows(log.read_text())) if log.exists() else 0
+        add("PASS" if n else "FAIL", "changelog", f"{n} entr{'y' if n == 1 else 'ies'}" if n else "no entry for this version")
+
+    print(f"{v.name}   {a.aspect}")
+    for status, item, detail in rows:
+        print(f"  {status:<5}  {item:<26} {detail}")
+    failed = any(s == "FAIL" for s, _, _ in rows)
+    print("\nNot deliverable until every FAIL is fixed." if failed
+          else "\nAll measurable checks pass. The author still watches and signs off.")
+    return 1 if failed else 0
+
+# ---------------------------------------------------------------- main
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="claudemini-video", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    s = sub.add_parser("new"); s.add_argument("dir"); s.add_argument("--title")
+    s.add_argument("--lang", choices=["en", "zh"], default="en"); s.set_defaults(fn=cmd_new)
+    s = sub.add_parser("lint"); s.add_argument("scripts", nargs="+"); s.set_defaults(fn=cmd_lint)
+    s = sub.add_parser("time"); s.add_argument("script"); s.add_argument("--frame", type=int)
+    s.add_argument("--shot-frames"); s.add_argument("--aspect", choices=list(SIZES), default="16x9")
+    s.add_argument("--quality", choices=["preview", "final"], default="preview")
+    s.add_argument("--no-repro", action="store_true"); s.add_argument("--blender")
+    s.set_defaults(fn=cmd_time)
+    s = sub.add_parser("measure"); s.add_argument("video")
+    s.add_argument("--threshold", type=float, default=0.3); s.add_argument("--json", action="store_true")
+    s.add_argument("--save-targets", metavar="PROJECT"); s.set_defaults(fn=cmd_measure)
+    s = sub.add_parser("check"); s.add_argument("video")
+    s.add_argument("--aspect", choices=list(SIZES), required=True); s.add_argument("--project")
+    s.add_argument("--lufs", type=float, default=TARGET_LUFS)
+    s.add_argument("--threshold", type=float, default=0.3); s.set_defaults(fn=cmd_check)
+    s = sub.add_parser("version"); s.add_argument("project"); s.set_defaults(fn=cmd_version)
+    s = sub.add_parser("log"); s.add_argument("project"); s.add_argument("what")
+    s.add_argument("--version"); s.add_argument("--cost", default="0")
+    s.add_argument("--approved-by", default="author"); s.set_defaults(fn=cmd_log)
+    a = ap.parse_args(argv)
+    return a.fn(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

@@ -106,6 +106,30 @@ security add-generic-password -a "$USER" -s claudemini-gemini-api-key -w
 
 The chat apps cannot switch their own model. When Gemini runs out in the Antigravity app, pick Claude in its model menu to use Antigravity's Claude quota.
 
+## Video workflow
+
+A gated workflow for making videos with AI: Gemini writes the Blender, editing and audio scripts; Claude reviews and runs them; you make every judgement of taste and every spending decision.
+Ask Claude Code to make a video and it follows the `ai-video` skill.
+
+- **Ten stages, each with a gate**: brief, reference measurement, script, style frames, animatic, assets and scenes, render, edit and sound, full check, delivery. Claude stops at every gate and waits for you.
+- **Gemini writes, Claude reviews**: every scene script must pass a ten-item checklist. It must run headless, be reproducible, keep parameters in one place, use no machine-specific paths, stay in bounds, use one scene for both aspect ratios, be timed, match the script, use only licensed assets, and be documented.
+- **Nothing is published, uploaded or paid for without your explicit yes.** Paid services are quoted first.
+
+`claudemini-video` automates the parts that can be measured:
+
+```bash
+claudemini-video new my-film --title "My film" --lang zh    # project layout and templates
+claudemini-video measure reference.mp4 --save-targets my-film  # shots, shot length, fps, colour, loudness
+claudemini-video lint my-film/scenes/*.py                  # review checklist, static part
+claudemini-video time my-film/scenes/shot01.py --shot-frames 1-120  # headless run, timing, reproducibility
+claudemini-video version my-film                           # next renders/vN folder
+claudemini-video log my-film "new music" --version v3 --cost 0 --approved-by me
+claudemini-video check final.mp4 --aspect 9x16 --project my-film  # delivery spec, targets, licenses
+```
+
+`check` fails when the file is not H.264/MP4/yuv420p, not 1920×1080 or 1080×1920, not within 1 LU of −14 LUFS, has no cover image, misses the reference frame rate, or has any empty cell in `LICENSES.md`.
+It needs [Blender](https://www.blender.org/) and [ffmpeg](https://ffmpeg.org/) (`brew install blender ffmpeg`).
+
 ## Repository layout
 
 | Path | Contents |
@@ -116,6 +140,9 @@ The chat apps cannot switch their own model. When Gemini runs out in the Antigra
 | `gemini/settings.json` | Allowlists only `ask-claude` in agy unattended mode |
 | `bin/ask-claude` | Gemini → Claude bridge command (including loop guards) |
 | `bin/claudemini` | Quota fallback: runs a task on the first AI that still has quota |
+| `bin/claudemini-video` | Video workflow checks: project layout, script lint, render timing, measurement, delivery check |
+| `claude/skills/ai-video/` | Claude skill: the ten-stage video workflow with gates |
+| `gemini/skills/video-coder/` | Gemini skill: how to write video scripts from a brief |
 | `patches/gemini-mcp-tool-pr108.diff` | Patch so gemini-mcp-tool forwards `--model` to agy |
 | `experiment/` | Token-savings A/B experiment: tasks, rubrics, runner script, and raw answers |
 | `REPORT.md` | Experiment report |
@@ -135,7 +162,7 @@ The chat apps cannot switch their own model. When Gemini runs out in the Antigra
 
 ```bash
 claude mcp remove gemini-cli -s user
-rm -rf ~/.claudemini ~/.local/bin/ask-claude ~/.local/bin/claudemini ~/.gemini/config/skills/ask-claude
+rm -rf ~/.claudemini ~/.local/bin/ask-claude ~/.local/bin/claudemini ~/.local/bin/claudemini-video ~/.claude/skills/ai-video ~/.gemini/config/skills/video-coder ~/.gemini/config/skills/ask-claude
 ```
 
 Then manually remove the "# Delegating to Gemini" section from `~/.claude/CLAUDE.md` and the "## Working with Claude" section from `~/.gemini/GEMINI.md`.

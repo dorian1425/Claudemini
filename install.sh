@@ -46,10 +46,14 @@ else
   run "sed 's/gemini-4-neon-high/$MODEL/g' \"$REPO/claude/CLAUDE.md\" >> \"$HOME/.claude/CLAUDE.md\""
 fi
 
-say "4/5 ask-claude + claudemini commands, Gemini rules, permission"
+say "4/5 ask-claude, claudemini, claudemini-video; Claude + Gemini skills and rules"
 run "mkdir -p \"$BIN\" \"$GEM_SKILLS/ask-claude\" \"$HOME/.gemini/antigravity-cli\""
 run "install -m 755 \"$REPO/bin/ask-claude\" \"$BIN/ask-claude\""
 run "install -m 755 \"$REPO/bin/claudemini\" \"$BIN/claudemini\""
+run "install -m 755 \"$REPO/bin/claudemini-video\" \"$BIN/claudemini-video\""
+run "mkdir -p \"$HOME/.claude/skills/ai-video\" \"$GEM_SKILLS/video-coder\""
+run "cp \"$REPO/claude/skills/ai-video/SKILL.md\" \"$HOME/.claude/skills/ai-video/SKILL.md\""
+run "cp \"$REPO/gemini/skills/video-coder/SKILL.md\" \"$GEM_SKILLS/video-coder/SKILL.md\""
 run "sed 's|__ASK_CLAUDE__|$BIN/ask-claude|g' \"$REPO/gemini/skills/ask-claude/SKILL.md\" > \"$GEM_SKILLS/ask-claude/SKILL.md\""
 if [ -f "$HOME/.gemini/GEMINI.md" ] && grep -q "## Working with Claude" "$HOME/.gemini/GEMINI.md"; then
   echo "    GEMINI.md already has the rules, skipped"
