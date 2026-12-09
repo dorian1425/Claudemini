@@ -5,7 +5,7 @@ Fallback chain (default, --prefer claude):
 
   claude      Claude Code (claude -p, Opus)              your Claude plan
   gemini      Antigravity Gemini (agy, gemini-4-neon-high) your Antigravity quota
-  agy-claude  Claude inside Antigravity (agy, Claude Opus) Antigravity's Claude quota
+  agy-claude  Claude inside Antigravity (agy, newest Opus) Antigravity's Claude quota
   api         Gemini via Google AI Studio (agy + API key)  your API key (may be billed)
 
 --prefer gemini swaps the first two. When a backend reports a usage or rate
@@ -59,7 +59,7 @@ HOME = Path.home()
 STATE = Path(os.environ.get("CLAUDEMINI_STATE", HOME / ".claudemini" / "quota"))
 COOLDOWN_MIN = float(os.environ.get("CLAUDEMINI_COOLDOWN_MIN", "30"))
 GEMINI_MODEL = os.environ.get("CLAUDEMINI_GEMINI_MODEL", "gemini-4-neon-high")
-AGY_CLAUDE_MODEL = os.environ.get("CLAUDEMINI_AGY_CLAUDE_MODEL", "claude-opus-5-5-high")
+AGY_CLAUDE_MODEL = os.environ.get("CLAUDEMINI_AGY_CLAUDE_MODEL", "auto")  # auto = newest Opus in agy
 API_MODEL = os.environ.get("CLAUDEMINI_API_MODEL", "gemini-4-neon-high")
 KEYCHAIN_SERVICE = "claudemini-gemini-api-key"
 READ_ONLY = ("Read-only task: do not create, modify or delete any files, and do "
@@ -69,7 +69,7 @@ BACKENDS = ["claude", "gemini", "agy-claude", "api"]
 LABELS = {
     "claude": "Claude Code (Opus)",
     "gemini": f"Antigravity Gemini ({GEMINI_MODEL})",
-    "agy-claude": f"Antigravity Claude ({AGY_CLAUDE_MODEL})",
+    "agy-claude": "Antigravity Claude (newest Opus)" if AGY_CLAUDE_MODEL == "auto" else f"Antigravity Claude ({AGY_CLAUDE_MODEL})",
     "api": f"Google AI Studio API ({API_MODEL})",
 }
 
@@ -234,6 +234,34 @@ def agy_prompt(task, opts):
     return "\n\n".join(parts)
 
 
+def agy_claude_model():
+    """Newest claude-opus-*-high that agy offers (cached for a day)."""
+    if AGY_CLAUDE_MODEL != "auto":
+        return AGY_CLAUDE_MODEL
+    cache = STATE.parent / "agy-opus-model"
+    try:
+        if time.time() - cache.stat().st_mtime < 86400:
+            return cache.read_text().strip()
+    except OSError:
+        pass
+    best, fallback = None, "claude-opus-5-5-high"
+    if AGY_BIN:
+        try:
+            r = subprocess.run([AGY_BIN, "models"], capture_output=True, text=True, timeout=60)
+            found = re.findall(r"^(claude-opus-([\d-]+?)-high)\b", r.stdout, re.M)
+            if found:
+                best = max(found, key=lambda m: [int(x) for x in m[1].split("-")])[0]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    model = best or fallback
+    try:
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        cache.write_text(model)
+    except OSError:
+        pass
+    return model
+
+
 def run_backend(name, task, opts):
     fake = dict(p.split("=", 1) for p in os.environ.get("CLAUDEMINI_FAKE", "").split(",") if "=" in p)
     if name in fake:
@@ -244,7 +272,7 @@ def run_backend(name, task, opts):
     if name == "gemini":
         return run_agy(task, opts, GEMINI_MODEL)
     if name == "agy-claude":
-        return run_agy(task, opts, AGY_CLAUDE_MODEL)
+        return run_agy(task, opts, agy_claude_model())
     return run_agy(task, opts, API_MODEL, api=True)
 
 
@@ -315,7 +343,7 @@ def chat(opts):
             env["GEMINI_API_KEY"] = api_key() or ""
             cmd = [AGY_BIN, "--model", API_MODEL, "--settings", json.dumps({"modelProvider": "gemini"})]
         else:
-            cmd = [AGY_BIN, "--model", GEMINI_MODEL if b == "gemini" else AGY_CLAUDE_MODEL]
+            cmd = [AGY_BIN, "--model", GEMINI_MODEL if b == "gemini" else agy_claude_model()]
         note(f"opening an interactive session on {b}: {LABELS[b]}")
         os.chdir(opts["dir"])
         os.execvpe(cmd[0], cmd, env)

@@ -107,6 +107,11 @@ merged:
 9. Clean assets: no texture, font or model with unclear source or license. (you, using the list `lint` prints)
 10. Documented: the header says what it does, how to run it and where output goes. (auto)
 
+Review cheaply: Gemini's scripts can be tens of thousands of tokens. Do not
+read a whole generated file. Read the header, the config block, and the
+lines `lint` flags; use Grep for anything else you need (timings, caption
+positions).
+
 For each failure, send Gemini the reason and the fix. If the same problem
 comes back twice, fix it yourself and log it.
 

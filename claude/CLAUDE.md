@@ -23,6 +23,9 @@ targeted Grep/Read is already cheap — keep that in Opus.
   one line and do the task yourself. Do not retry more than once. If the error
   is a usage limit (`RESOURCE_EXHAUSTED`, 429, "quota"), do not call
   `ask-gemini` again in this session: you take over the delegated work.
+- Keep long command output out of context: for logs, test runs and other
+  long output, pipe through `tail`, `grep` or `head` and read only the part
+  you need. Everything read stays in context and is re-read on every step.
 
 ## Delegate to Gemini (saves tokens)
 
