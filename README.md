@@ -106,6 +106,30 @@ security add-generic-password -a "$USER" -s claudemini-gemini-api-key -w
 
 The chat apps cannot switch their own model. When Gemini runs out in the Antigravity app, pick Claude in its model menu to use Antigravity's Claude quota.
 
+## Watching a delegation live
+
+While Claude waits on Gemini, the app only shows "waiting for the result".
+Run this in a terminal to see what is happening:
+
+```bash
+claudemini watch
+```
+
+It follows every running Gemini (agy) job, and every Claude job started by `ask-claude` or `claudemini`.
+For each step it prints the thinking summary, each tool call (file, command), a short result, the tokens used, and the final answer.
+While a step is still running, it prints a heartbeat every 15 seconds, so you can tell it is still thinking or writing a long output.
+It only reads the transcripts that agy and Claude Code already write, so it changes nothing about how they run.
+
+## Turning MCP servers off and on
+
+Every MCP server's tool list is sent with every request, so servers you rarely use cost tokens all the time.
+
+```bash
+claudemini mcp-list          # what is on, what is off
+claudemini mcp-off rea       # turn off; its settings are kept in ~/.claudemini/mcp-off/
+claudemini mcp-on rea        # turn back on, then start a new Claude Code session
+```
+
 ## Video workflow
 
 A gated workflow for making videos with AI: Gemini writes the Blender, editing and audio scripts; Claude reviews and runs them; you make every judgement of taste and every spending decision.

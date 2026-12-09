@@ -19,6 +19,10 @@ Usage:
                                      backend that answers a short probe
   claudemini status                  show cooldowns, binaries and the API key
   claudemini reset [backend]         clear cooldowns
+  claudemini watch [--since MIN]     live view of running Gemini and Claude delegations:
+                                     thinking summaries, tool calls, tokens, answer
+  claudemini mcp-off NAME / mcp-on NAME / mcp-list
+                                     turn a user-scope MCP server off (settings kept) or back on
 
 Options:
   --prefer claude|gemini   which backend to try first (default: claude)
@@ -40,6 +44,7 @@ Testing: CLAUDEMINI_FAKE="claude=quota,gemini=error" makes those backends
 fail without running them.
 """
 
+import datetime as dt
 import json
 import os
 import re
@@ -47,6 +52,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from pathlib import Path
 
 HOME = Path.home()
@@ -174,8 +180,10 @@ def run_claude(task, opts):
         return "unavailable", "", "claude not found on PATH"
     perms = (["--permission-mode", "acceptEdits"] if opts["write"] else
              ["--permission-mode", "default", "--disallowedTools", "Edit", "Write", "NotebookEdit"])
+    sid = str(uuid.uuid4())
+    register_run(sid, "claude", task, opts["dir"])
     cmd = [CLAUDE_BIN, "-p", task, "--model", "opus", *perms,
-           "--strict-mcp-config", "--output-format", "json"]
+           "--strict-mcp-config", "--output-format", "json", "--session-id", sid]
     if opts["system"]:
         cmd += ["--append-system-prompt", opts["system"]]
     rc, out, err = run_cmd(cmd, opts["dir"], base_env(), opts["timeout"])
@@ -315,6 +323,270 @@ def chat(opts):
     return 5
 
 
+# ---------- live progress: claudemini watch ----------
+
+LIVE = HOME / ".claudemini" / "live"
+AGY_BRAIN = HOME / ".gemini" / "antigravity-cli" / "brain"
+
+
+def register_run(sid, backend, task, cwd):
+    try:
+        LIVE.mkdir(parents=True, exist_ok=True)
+        (LIVE / f"{sid}.json").write_text(json.dumps({
+            "id": sid, "backend": backend, "task": task[:200], "cwd": cwd, "started": time.time()}))
+    except OSError:
+        pass
+
+
+def _short(v, n=110):
+    v = " ".join(str(v).split())
+    return v if len(v) <= n else v[: n - 1] + "…"
+
+
+def _short_path(v, n=90):
+    v = str(v)
+    if "/" in v and " " not in v.strip() or v.startswith("/"):
+        if len(v) > n:
+            parts = v.rstrip("/").split("/")
+            tail = "/".join(parts[-3:])
+            return "…/" + tail[-(n - 2):]
+        return v
+    return _short(v, n)
+
+
+def _event_time(e):
+    ts = e.get("created_at") or e.get("timestamp")
+    if ts:
+        try:
+            t = dt.datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+            return t.astimezone().strftime("%H:%M:%S")
+        except ValueError:
+            pass
+    return time.strftime("%H:%M:%S")
+
+
+def _agy_args(args):
+    """agy stores tool args as JSON-encoded strings; show the telling ones."""
+    if not isinstance(args, dict):
+        return _short(args, 80)
+    shown = []
+    for k in ("Path", "AbsolutePath", "TargetFile", "DirectoryPath", "CommandLine", "Command",
+              "Query", "Url", "SearchPath", "Pattern"):
+        if k in args:
+            val = args[k]
+            try:
+                val = json.loads(val)
+            except (TypeError, ValueError):
+                pass
+            shown.append(_short_path(val, 90))
+    return " ".join(shown) or ", ".join(list(args)[:3])
+
+
+def _agy_events(e):
+    """Turn one agy transcript step into (kind, text, done) lines."""
+    out, done = [], False
+    if e.get("type") == "USER_INPUT":
+        txt = re.sub(r"</?USER_REQUEST>", "", str(e.get("content", "")))
+        out.append(("task", _short(txt, 140)))
+    elif e.get("type") == "PLANNER_RESPONSE":
+        if e.get("thinking"):
+            out.append(("think", _short(e["thinking"], 160)))
+        calls = e.get("tool_calls") or []
+        if isinstance(calls, str):
+            try:
+                calls = json.loads(calls)
+            except ValueError:
+                calls = []
+        for c in calls if isinstance(calls, list) else []:
+            if isinstance(c, dict):
+                out.append(("tool", f"{c.get('name')}  {_agy_args(c.get('args'))}"))
+        tok = [f"{k.split('_')[0]} {int(e[k]):,}" for k in ("input_tokens", "cache_read_tokens", "output_tokens")
+               if str(e.get(k, "")).isdigit() and int(e[k])]
+        if tok:
+            out.append(("tokens", " · ".join(tok).replace("cache", "cached")))
+        if e.get("content") and not calls:
+            out.append(("answer", _short(e["content"], 300)))
+            done = True
+    elif e.get("type") == "GENERIC" and e.get("content"):
+        last = str(e["content"]).splitlines()[-1] if str(e["content"]).strip() else ""
+        if last:
+            out.append(("result", _short(last, 120)))
+    return out, done
+
+
+def _claude_events(e, seen):
+    out, done = [], False
+    m = e.get("message") or {}
+    content = m.get("content")
+    if e.get("type") == "user" and isinstance(content, str) and "task" not in seen:
+        seen.add("task")
+        return [("task", _short(content, 140))], False
+    if e.get("type") == "assistant" and isinstance(content, list):
+        mid = m.get("id", "")
+        for i, b in enumerate(content):
+            key = (mid, b.get("id") or f"{b.get('type')}:{str(b.get('text') or b.get('thinking') or '')[:80]}")
+            if key in seen:
+                continue
+            seen.add(key)
+            t = b.get("type")
+            if t == "thinking":
+                out.append(("think", _short(b.get("thinking") or "(thinking — summary hidden)", 160)))
+            elif t == "tool_use":
+                inp = b.get("input") or {}
+                key = next((inp[k] for k in ("file_path", "path", "command", "pattern", "url", "prompt")
+                            if k in inp), "")
+                out.append(("tool", f"{b.get('name')}  {_short_path(key, 90)}"))
+            elif t == "text" and b.get("text", "").strip():
+                out.append(("answer" if m.get("stop_reason") == "end_turn" else "say",
+                            _short(b["text"], 300)))
+        u = m.get("usage") or {}
+        tok = [f"{label} {u[k]:,}" for k, label in (("input_tokens", "in"),
+               ("cache_read_input_tokens", "cached"), ("output_tokens", "out")) if u.get(k)]
+        if tok and ("usage", mid) not in seen and out:
+            seen.add(("usage", mid))
+            out.append(("tokens", " · ".join(tok)))
+        done = m.get("stop_reason") == "end_turn"
+    elif e.get("type") == "user" and isinstance(content, list):
+        for b in content:
+            if b.get("type") == "tool_result":
+                c = b.get("content")
+                c = c if isinstance(c, str) else " ".join(x.get("text", "") for x in c or [] if isinstance(x, dict))
+                lines = [l for l in c.splitlines() if l.strip()]
+                out.append(("result", ("error: " if b.get("is_error") else "") + _short(lines[-1] if lines else "(empty)", 120)))
+    return out, done
+
+
+ICONS = {"task": "▶ task  ", "think": "💭", "tool": "🔧", "result": "  ↳", "tokens": "  ·",
+         "say": "💬", "answer": "✅ done "}
+
+
+class Source:
+    def __init__(self, path, label, parse):
+        self.path, self.label, self.parse = path, label, parse
+        self.pos, self.buf, self.done = 0, "", False
+        self.last = time.time()
+        self.steps = 0
+        self.seen = set()
+
+    def poll(self):
+        try:
+            with open(self.path, encoding="utf-8", errors="replace") as f:
+                f.seek(self.pos)
+                chunk = f.read()
+                self.pos = f.tell()
+        except OSError:
+            return []
+        self.buf += chunk
+        *lines, self.buf = self.buf.split("\n")
+        events = []
+        for line in lines:
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            evs, done = self.parse(e, self.seen) if self.parse is _claude_events else self.parse(e)
+            stamp = _event_time(e)
+            evs = [(stamp, k, t) for k, t in evs]
+            if evs:
+                self.last = time.time()
+                self.steps += 1
+                self.done = done
+            events += evs
+        return events
+
+
+def watch(argv):
+    since = 10.0
+    if "--since" in argv:
+        since = float(argv[argv.index("--since") + 1])
+    show_tokens = "--no-tokens" not in argv
+    start = time.time()
+    sources = {}
+    print(f"[claudemini watch] following Gemini (agy) runs and Claude runs started by claudemini/"
+          f"ask-claude; showing runs active in the last {since:g} min. Ctrl-C to stop.", flush=True)
+
+    def discover():
+        cutoff = time.time() - since * 60
+        for p in AGY_BRAIN.glob("*/.system_generated/logs/transcript.jsonl"):
+            try:
+                if p not in sources and p.stat().st_mtime >= cutoff:
+                    sources[p] = Source(p, "Gemini " + p.parts[-4][:8], _agy_events)
+            except OSError:
+                pass
+        for reg in LIVE.glob("*.json") if LIVE.exists() else []:
+            try:
+                if reg.stat().st_mtime < cutoff - 3600:
+                    reg.unlink(missing_ok=True)   # tidy old registrations
+                    continue
+                info = json.loads(reg.read_text())
+            except (OSError, ValueError):
+                continue
+            for p in (HOME / ".claude" / "projects").glob(f"*/{info['id']}.jsonl"):
+                if p not in sources:
+                    sources[p] = Source(p, "Claude " + info["id"][:8], _claude_events)
+
+    last_beat = 0.0
+    try:
+        while True:
+            discover()
+            for src in list(sources.values()):
+                for stamp, kind, text in src.poll():
+                    if kind == "tokens" and not show_tokens:
+                        continue
+                    print(f"{stamp} [{src.label}] {ICONS[kind]} {text}", flush=True)
+            now = time.time()
+            if now - last_beat >= 15:
+                last_beat = now
+                for src in sources.values():
+                    idle = now - src.last
+                    if not src.done and 15 <= idle < 3600:
+                        print(f"{time.strftime('%H:%M:%S')} [{src.label}] ⏳ working on the next step "
+                              f"for {int(idle // 60)}m{int(idle % 60):02d}s (thinking or writing a long output)",
+                              flush=True)
+            time.sleep(1)
+    except KeyboardInterrupt:
+        return 0
+
+
+# ---------- MCP servers on/off ----------
+
+MCP_OFF = HOME / ".claudemini" / "mcp-off"
+
+
+def mcp_toggle(argv):
+    if len(argv) < 2 or argv[0] not in ("mcp-off", "mcp-on"):
+        print("usage: claudemini mcp-off NAME | mcp-on NAME | mcp-list", file=sys.stderr)
+        return 2
+    name = argv[1]
+    saved = MCP_OFF / f"{name}.json"
+    if argv[0] == "mcp-off":
+        cfg = json.loads((HOME / ".claude.json").read_text()).get("mcpServers", {}).get(name)
+        if not cfg:
+            print(f"no user-scope MCP server named {name!r}", file=sys.stderr)
+            return 1
+        MCP_OFF.mkdir(parents=True, exist_ok=True)
+        saved.write_text(json.dumps(cfg, indent=1))
+        r = subprocess.run([CLAUDE_BIN, "mcp", "remove", name, "-s", "user"])
+        print(f"{name} is off; its settings are kept in {saved}. Turn it back on with: claudemini mcp-on {name}")
+        return r.returncode
+    if not saved.exists():
+        print(f"nothing saved for {name!r} in {MCP_OFF}", file=sys.stderr)
+        return 1
+    r = subprocess.run([CLAUDE_BIN, "mcp", "add-json", name, saved.read_text(), "-s", "user"])
+    if r.returncode == 0:
+        saved.unlink()
+        print(f"{name} is on again. Start a new Claude Code session to load it.")
+    return r.returncode
+
+
+def mcp_list():
+    on = json.loads((HOME / ".claude.json").read_text()).get("mcpServers", {})
+    off = sorted(p.stem for p in MCP_OFF.glob("*.json")) if MCP_OFF.exists() else []
+    print("on:  " + (", ".join(on) or "none"))
+    print("off: " + (", ".join(off) or "none") + "   (claudemini mcp-on NAME)")
+    return 0
+
+
 def status():
     print(f"cooldown: {COOLDOWN_MIN:g} min   state: {STATE}")
     for b in BACKENDS:
@@ -365,6 +637,12 @@ def parse(argv):
 def main(argv):
     if argv[:1] == ["status"]:
         return status()
+    if argv[:1] == ["watch"]:
+        return watch(argv[1:])
+    if argv[:1] in (["mcp-off"], ["mcp-on"]):
+        return mcp_toggle(argv)
+    if argv[:1] == ["mcp-list"]:
+        return mcp_list()
     if argv[:1] == ["reset"]:
         clear(argv[1] if len(argv) > 1 else None)
         return status()
