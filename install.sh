@@ -35,7 +35,7 @@ run "(cd \"$MCP_DIR\" && npm ci --ignore-scripts --silent && npm run build --sil
 
 say "2/5 register MCP server 'gemini-cli' in Claude Code (user scope)"
 run "claude mcp remove gemini-cli -s user >/dev/null 2>&1 || true"
-run "claude mcp add --scope user gemini-cli -e GEMINI_MCP_BACKEND=agy -e AGY_CLI_PATH=\"$AGY\" -e GEMINI_DELEGATED=1 -- node \"$MCP_DIR/dist/index.js\""
+run "claude mcp add --scope user gemini-cli -e GEMINI_MCP_BACKEND=agy -e AGY_CLI_PATH=\"$BIN/agy-fallback\" -e GEMINI_DELEGATED=1 -- node \"$MCP_DIR/dist/index.js\""
 
 say "3/5 Claude rules -> ~/.claude/CLAUDE.md"
 mkdir -p "$HOME/.claude"
@@ -50,6 +50,7 @@ say "4/5 ask-claude, claudemini, claudemini-video; Claude + Gemini skills and ru
 run "mkdir -p \"$BIN\" \"$GEM_SKILLS/ask-claude\" \"$HOME/.gemini/antigravity-cli\""
 run "install -m 755 \"$REPO/bin/ask-claude\" \"$BIN/ask-claude\""
 run "install -m 755 \"$REPO/bin/claudemini\" \"$BIN/claudemini\""
+run "install -m 755 \"$REPO/bin/agy-fallback\" \"$BIN/agy-fallback\""
 run "install -m 755 \"$REPO/bin/claudemini-video\" \"$BIN/claudemini-video\""
 run "mkdir -p \"$HOME/.claude/skills/ai-video\" \"$GEM_SKILLS/video-coder\""
 run "cp \"$REPO/claude/skills/ai-video/SKILL.md\" \"$HOME/.claude/skills/ai-video/SKILL.md\""

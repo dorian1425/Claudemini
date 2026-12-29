@@ -72,16 +72,16 @@ Claudemini keeps working when one side hits its usage limit:
 
 | Situation | What happens |
 |---|---|
-| Gemini is out (Claude Code is driving) | `ask-gemini` reports a quota error; Claude does the delegated work itself and stops calling Gemini for the session. |
+| Gemini is out (Claude Code is driving) | The same `ask-gemini` call is repeated with your Google API key, and the reply says so. If that fails too, Claude does the work itself. |
 | Claude is out (Gemini is driving) | `ask-claude` exits with code 4; Gemini does the task itself. |
-| Both are out | Run the task with `claudemini`. It falls back to Claude inside Antigravity, then to the Gemini API with your own key. |
+| Both are out | Run the task with `claudemini`. It falls back to the Gemini API with your own key, then to Claude inside Antigravity. |
 
 `claudemini` runs a task on the first AI that still has quota:
 
 1. Claude Code (Opus), on your Claude plan
 2. Antigravity Gemini (`gemini-4-neon-high`)
-3. Claude inside Antigravity (`claude-opus-5-5-high`), on Antigravity's Claude quota
-4. Gemini through the Google AI Studio API, on your API key, which may be billed
+3. Gemini through the Google AI Studio API, on your API key, which may be billed
+4. Claude inside Antigravity (newest Opus), on Antigravity's Claude quota
 
 ```bash
 claudemini "summarize the PDFs in ./papers, 5 bullets each"   # headless, read-only
@@ -91,7 +91,7 @@ claudemini chat                                                # interactive, on
 claudemini status                                              # what is out of quota right now
 ```
 
-A backend that reports a usage limit is skipped for 30 minutes (`CLAUDEMINI_COOLDOWN_MIN`); `claudemini reset` clears that.
+A backend that reports a usage limit is skipped until the reset time in its message, or for 30 minutes (`CLAUDEMINI_COOLDOWN_MIN`) if it gives none; `claudemini reset` clears that.
 Other failures, such as a login error, also fall through to the next backend, but without a cooldown.
 Workers started by `claudemini` cannot call `ask-claude` or `claudemini` again, so there are no loops.
 
@@ -117,7 +117,9 @@ claudemini watch
 
 It follows every running Gemini (agy) job, and every Claude job started by `ask-claude` or `claudemini`.
 For each step it prints the thinking summary, each tool call (file, command), a short result, the tokens used, and the final answer.
-While a step is still running, it prints a heartbeat every 15 seconds, so you can tell it is still thinking or writing a long output.
+When Antigravity runs out of quota, it also shows the switch to the API key.
+The bottom line updates live: the current step, how long it has been running, the tool in use, and the answer as it is being written.
+The Claude desktop app itself only shows elapsed time for an MCP tool, so this view is the place to look; the rules tell Claude to open it for you.
 It only reads the transcripts that agy and Claude Code already write, so it changes nothing about how they run.
 
 ## Turning MCP servers off and on
@@ -163,6 +165,7 @@ It needs [Blender](https://www.blender.org/) and [ffmpeg](https://ffmpeg.org/) (
 | `gemini/skills/ask-claude/` | Skill for Gemini to invoke Claude |
 | `gemini/settings.json` | Allowlists only `ask-claude` in agy unattended mode |
 | `bin/ask-claude` | Gemini → Claude bridge command (including loop guards) |
+| `bin/agy-fallback` | Stand-in for `agy` used by `ask-gemini`: Antigravity first, then your Google API key |
 | `bin/claudemini` | Quota fallback: runs a task on the first AI that still has quota |
 | `bin/claudemini-video` | Video workflow checks: project layout, script lint, render timing, measurement, delivery check |
 | `claude/skills/ai-video/` | Claude skill: the ten-stage video workflow with gates |
@@ -186,7 +189,7 @@ It needs [Blender](https://www.blender.org/) and [ffmpeg](https://ffmpeg.org/) (
 
 ```bash
 claude mcp remove gemini-cli -s user
-rm -rf ~/.claudemini ~/.local/bin/ask-claude ~/.local/bin/claudemini ~/.local/bin/claudemini-video ~/.claude/skills/ai-video ~/.gemini/config/skills/video-coder ~/.gemini/config/skills/ask-claude
+rm -rf ~/.claudemini ~/.local/bin/ask-claude ~/.local/bin/claudemini ~/.local/bin/agy-fallback ~/.local/bin/claudemini-video ~/.claude/skills/ai-video ~/.gemini/config/skills/video-coder ~/.gemini/config/skills/ask-claude
 ```
 
 Then manually remove the "# Delegating to Gemini" section from `~/.claude/CLAUDE.md` and the "## Working with Claude" section from `~/.gemini/GEMINI.md`.

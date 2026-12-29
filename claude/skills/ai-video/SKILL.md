@@ -25,8 +25,8 @@ the `ask-gemini` tool of the `gemini-cli` MCP server.
   speed with sound, and you cannot hear.
 - Never publish, upload or spend money without the author's explicit yes.
 - In video projects this skill overrides the global "code stays in Opus"
-  rule: Gemini writes the scripts, you review them. If Gemini is out of
-  quota or failing, write the script yourself and log that in CHANGELOG.md.
+  rule: Gemini writes the scripts, you review them. If `ask-gemini`
+  reports an error, write the script yourself and log that in CHANGELOG.md.
 
 ## 2. Ten stages, each with a gate
 

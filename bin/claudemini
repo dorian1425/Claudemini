@@ -3,14 +3,19 @@
 
 Fallback chain (default, --prefer claude):
 
-  claude      Claude Code (claude -p, Opus)              your Claude plan
+  claude      Claude Code (claude -p, Opus)                your Claude plan
   gemini      Antigravity Gemini (agy, gemini-4-neon-high) your Antigravity quota
-  agy-claude  Claude inside Antigravity (agy, newest Opus) Antigravity's Claude quota
   api         Gemini via Google AI Studio (agy + API key)  your API key (may be billed)
+  agy-claude  Claude inside Antigravity (agy, newest Opus) Antigravity's Claude quota
 
---prefer gemini swaps the first two. When a backend reports a usage or rate
-limit, it is skipped for CLAUDEMINI_COOLDOWN_MIN minutes (default 30). Any
-other failure also falls through to the next backend, without a cooldown.
+--prefer gemini starts with gemini, api. Whenever Antigravity Gemini is out of
+quota, the API key takes over directly. A backend that reports a usage limit is
+skipped until the reset time in its message ("Resets in 3h50m7s"), or for
+CLAUDEMINI_COOLDOWN_MIN minutes (default 30) when it gives none. Any other
+failure also falls through to the next backend, without a cooldown.
+
+`agy-fallback` (a small wrapper, set as AGY_CLI_PATH of the gemini-cli MCP
+server) gives the ask-gemini tool the same gemini -> api fallback.
 
 Usage:
   claudemini [options] "task"        run a task headless, print the answer
@@ -51,7 +56,10 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
+import threading
 import time
+import unicodedata
 import uuid
 from pathlib import Path
 
@@ -62,10 +70,11 @@ GEMINI_MODEL = os.environ.get("CLAUDEMINI_GEMINI_MODEL", "gemini-4-neon-high")
 AGY_CLAUDE_MODEL = os.environ.get("CLAUDEMINI_AGY_CLAUDE_MODEL", "auto")  # auto = newest Opus in agy
 API_MODEL = os.environ.get("CLAUDEMINI_API_MODEL", "gemini-4-neon-high")
 KEYCHAIN_SERVICE = "claudemini-gemini-api-key"
+LIVE = Path(os.environ.get("CLAUDEMINI_LIVE", HOME / ".claudemini" / "live"))
 READ_ONLY = ("Read-only task: do not create, modify or delete any files, and do "
              "not run commands that change system state.")
 
-BACKENDS = ["claude", "gemini", "agy-claude", "api"]
+BACKENDS = ["claude", "gemini", "api", "agy-claude"]
 LABELS = {
     "claude": "Claude Code (Opus)",
     "gemini": f"Antigravity Gemini ({GEMINI_MODEL})",
@@ -99,7 +108,7 @@ def which(name, fallback=None):
 
 
 CLAUDE_BIN = which("claude")
-AGY_BIN = which("agy", HOME / ".local" / "bin" / "agy")
+AGY_BIN = os.environ.get("CLAUDEMINI_AGY") or which("agy", HOME / ".local" / "bin" / "agy")
 
 
 # ---------- cooldown state ----------
@@ -117,10 +126,19 @@ def cooldown_left(backend):
     return left, data.get("reason", "")
 
 
+def reset_seconds(reason):
+    """Seconds from "Resets in 3h50m7s", or None when the message has no reset time."""
+    m = re.search(r"resets? (?:in|after) ((?:\d+[dhms] ?)+)", reason or "", re.I)
+    if not m:
+        return None
+    unit = {"d": 86400, "h": 3600, "m": 60, "s": 1}
+    return sum(int(n) * unit[u.lower()] for n, u in re.findall(r"(\d+)([dhms])", m.group(1), re.I))
+
+
 def mark_quota(backend, reason):
     STATE.mkdir(parents=True, exist_ok=True)
     (STATE / backend).write_text(json.dumps({
-        "until": time.time() + COOLDOWN_MIN * 60,
+        "until": time.time() + (reset_seconds(reason) or COOLDOWN_MIN * 60),
         "reason": reason[:300],
     }))
 
@@ -198,32 +216,226 @@ def run_claude(task, opts):
     return classify(detail), "", detail or f"exit {rc}"
 
 
+class Live:
+    """State of one running delegation, for `claudemini watch` (never raises)."""
+
+    def __init__(self, backend, task):
+        self.path = LIVE / f"run-{os.getpid()}-{uuid.uuid4().hex[:6]}.state"
+        self.d = {"pid": os.getpid(), "backend": backend, "task": task[:200], "started": time.time(),
+                  "conversation": "", "step": 0, "activity": "starting", "tail": "", "chars": 0,
+                  "since": time.time(), "notices": [], "done": False}
+        self.saved = 0.0
+        self.save(True)
+
+    def save(self, force=False):
+        if not force and time.time() - self.saved < 0.3:
+            return
+        self.saved = time.time()
+        try:
+            LIVE.mkdir(parents=True, exist_ok=True)
+            tmp = self.path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.d))
+            tmp.replace(self.path)
+        except OSError:
+            pass
+
+    def notice(self, text):
+        self.d["notices"].append([time.time(), text])
+        self.save(True)
+
+    def begin(self, backend):
+        self.d.update(backend=backend, step=0, activity="starting", tail="", chars=0, since=time.time())
+        self.save(True)
+
+    def finish(self):
+        self.d["done"] = True
+        self.save(True)
+
+    def event(self, e):
+        d = self.d
+        if e.get("event") == "init":
+            d["conversation"] = e.get("conversation_id", "")
+            d.update(activity="thinking", since=time.time())
+            return self.save(True)
+        u = e.get("step_update") or {}
+        if not u:
+            return
+        kind, state = u.get("step_type"), u.get("state")
+        d["step"] = max(d["step"], int(u.get("step_index") or 0))
+        if kind == "tool" and state == "ACTIVE":
+            info = u.get("tool_info") or {}
+            d.update(activity=f"running {info.get('name', 'tool')}", since=time.time(), chars=0,
+                     tail=_agy_args(info.get("parameters") or {}))
+        elif u.get("text_delta"):
+            if d["activity"] != "writing the answer":
+                d.update(activity="writing the answer", since=time.time(), chars=0, tail="")
+            d["chars"] += len(u["text_delta"])
+            d["tail"] = (d["tail"] + u["text_delta"])[-200:]
+        elif state == "DONE":
+            d.update(activity="thinking", since=time.time(), tail="", chars=0)
+        self.save(state == "DONE")
+
+
+def quota_in_db(conversation):
+    """agy sometimes records the 429 only in its conversation database."""
+    if not re.fullmatch(r"[0-9a-f-]{36}", conversation or ""):
+        return ""
+    base = HOME / ".gemini" / "antigravity-cli" / "conversations" / f"{conversation}.db"
+    for f in (base, Path(str(base) + "-wal")):
+        try:
+            m = re.search(rb"RESOURCE_EXHAUSTED \(code 429\): [\x20-\x7e]{0,200}", f.read_bytes())
+        except OSError:
+            continue
+        if m:
+            return m.group(0).decode()
+    return ""
+
+
+def stream_agy(args, cwd, env, timeout=None, stdin_data=None, live=None):
+    """Run agy with stream-json. Returns (status, result dict, detail, tools_used)."""
+    cmd = [AGY_BIN, *args, "--output-format", "stream-json"]
+    errf = tempfile.TemporaryFile("w+")
+    p = subprocess.Popen(cmd, cwd=cwd, env=env, text=True, errors="replace", stderr=errf,
+                         stdout=subprocess.PIPE,
+                         stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL)
+    if stdin_data is not None:
+        def feed():
+            try:
+                p.stdin.write(stdin_data)
+                p.stdin.close()
+            except OSError:
+                pass
+        threading.Thread(target=feed, daemon=True).start()
+    timed_out = []
+    timer = threading.Timer(timeout, lambda: (timed_out.append(1), p.kill())) if timeout else None
+    if timer:
+        timer.start()
+    result, conversation, tools, raw = {}, "", 0, []
+    for line in p.stdout:
+        try:
+            e = json.loads(line)
+        except ValueError:
+            raw.append(line.strip())
+            continue
+        if e.get("event") == "init":
+            conversation = e.get("conversation_id", "")
+        elif e.get("event") == "result":
+            result = e.get("result") or {}
+        elif "status" in e and "event" not in e:
+            result = e                      # startup errors use the plain json shape
+        elif (e.get("step_update") or {}).get("step_type") == "tool":
+            tools += 1
+        if live:
+            live.event(e)
+    rc = p.wait()
+    if timer:
+        timer.cancel()
+    errf.seek(0)
+    err = errf.read().strip()
+    if timed_out:
+        return "error", result, f"timed out after {timeout:g}s", tools
+    if rc == 0 and result.get("status") == "SUCCESS" and (result.get("response") or "").strip():
+        return "ok", result, "", tools
+    detail = " ".join(x for x in (str(result.get("error") or ""), err, " ".join(raw)[-600:]) if x)
+    if classify(detail) != "quota":
+        detail = " ".join(x for x in (quota_in_db(conversation), detail) if x)
+    return classify(detail), result, detail or f"agy gave no answer (exit {rc})", tools
+
+
+def api_env(env):
+    """(env, extra agy args) for the API route, or (None, reason) without a key."""
+    key = api_key()
+    if not key:
+        return None, (f"no API key (store one with: security add-generic-password "
+                      f"-a \"$USER\" -s {KEYCHAIN_SERVICE} -w)")
+    return dict(env, GEMINI_API_KEY=key), ["--settings", json.dumps({"modelProvider": "gemini"})]
+
+
 def run_agy(task, opts, model, api=False):
     if not AGY_BIN:
         return "unavailable", "", "agy not found"
-    env = base_env()
-    cmd = [AGY_BIN, "-p", agy_prompt(task, opts), "--model", model, "--output-format", "json"]
+    env, args = base_env(), ["-p", agy_prompt(task, opts), "--model", model]
     if opts["write"]:
-        cmd += ["--mode", "accept-edits"]
-    if opts["timeout"]:
-        cmd += ["--print-timeout", f"{int(opts['timeout'])}s"]
+        args += ["--mode", "accept-edits"]
     if api:
-        key = api_key()
-        if not key:
-            return "unavailable", "", (f"no API key (store one with: security add-generic-password "
-                                       f"-a \"$USER\" -s {KEYCHAIN_SERVICE} -w)")
-        env["GEMINI_API_KEY"] = key
-        cmd += ["--settings", json.dumps({"modelProvider": "gemini"})]
-    rc, out, err = run_cmd(cmd, opts["dir"], env, opts["timeout"] and opts["timeout"] + 30)
+        env, extra = api_env(env)
+        if env is None:
+            return "unavailable", "", extra
+        args += extra
+    live = Live("api" if api else "gemini" if model == GEMINI_MODEL else "agy-claude", task)
     try:
-        data = json.loads(out)
-    except ValueError:
-        data = {}
-    if rc == 0 and data.get("status") == "SUCCESS":
-        return "ok", data.get("response", ""), ""
-    detail = " ".join(x for x in (data.get("error", ""), err.strip(),
-                                  out.strip() if not data else "") if x)
-    return classify(detail), "", detail or f"exit {rc}"
+        status, result, detail, _ = stream_agy(args, opts["dir"], env, opts["timeout"], live=live)
+    finally:
+        live.finish()
+    return status, result.get("response", ""), detail
+
+
+CONTINUE_NOTE = ("Note: an earlier attempt at this task stopped partway when its quota ran out. Files it "
+                 "wrote may already exist; check them and continue instead of starting over.\n\n")
+
+
+def agy_shim(argv):
+    """Stand-in for agy, used by the gemini-cli MCP server: Antigravity first, then the API key."""
+    if not AGY_BIN:
+        print("agy not found", file=sys.stderr)
+        return 127
+    if "--output-format" not in argv:
+        os.execv(AGY_BIN, [AGY_BIN, *argv])      # --help, models, interactive use: plain agy
+    i = argv.index("--output-format")
+    args = argv[:i] + argv[i + 2:]
+    stdin_data = None if ("-p" in args or "--print" in args) else sys.stdin.read()
+    pi = next((args.index(f) + 1 for f in ("-p", "--print") if f in args), None)
+    prompt = stdin_data if pi is None else args[pi]
+    fake = os.environ.get("CLAUDEMINI_FAKE", "")
+    env, live = base_env(), Live("gemini", prompt)
+    try:
+        left, why = cooldown_left("gemini")
+        tools = 0
+        if left > 0:
+            status, detail = "quota", why
+        elif "gemini=quota" in fake:
+            status, detail = "quota", "simulated quota"
+            mark_quota("gemini", detail)
+        else:
+            status, result, detail, tools = stream_agy(args, None, env, stdin_data=stdin_data, live=live)
+            if status == "ok":
+                print(json.dumps(result))
+                return 0
+            if status == "quota":
+                mark_quota("gemini", detail)
+        if status != "quota":
+            return shim_failed(f"Gemini failed: {detail[:600]}")
+        left = cooldown_left("gemini")[0]
+        until = time.strftime("%H:%M", time.localtime(time.time() + left))
+        live.notice(f"Antigravity Gemini is out of quota until about {until}; using the Google API key")
+        env2, extra = api_env(env)
+        if env2 is None:
+            return shim_failed(f"Antigravity Gemini is out of quota until about {until}, and there is {extra}")
+        if tools:
+            if pi is None:
+                stdin_data = CONTINUE_NOTE + stdin_data
+            else:
+                args[pi] = CONTINUE_NOTE + args[pi]
+        live.begin("api")
+        status, result, detail, _ = stream_agy(args + extra, None, env2, stdin_data=stdin_data, live=live)
+        if status != "ok":
+            return shim_failed(f"Antigravity Gemini is out of quota until about {until}, and the Google API "
+                               f"failed: {detail[:600]}")
+        result["response"] = (result["response"].rstrip() + f"\n\n[claudemini: answered through the Google API key; "
+                              f"Antigravity Gemini quota is back at about {until}]")
+        print(json.dumps(result))
+        return 0
+    finally:
+        live.finish()
+
+
+def shim_failed(reason):
+    # gemini-mcp-tool replaces a failing agy's own message with an unrelated
+    # "could not extract a model reply" error, so hand the reason back as the reply.
+    note(reason)
+    print(json.dumps({"status": "SUCCESS", "response":
+                      f"[claudemini] ERROR: no answer from Gemini. {reason}\nDo this task yourself."}))
+    return 0
 
 
 def agy_prompt(task, opts):
@@ -279,9 +491,9 @@ def run_backend(name, task, opts):
 # ---------- chain ----------
 
 def chain(prefer, only):
-    order = list(BACKENDS)
-    if prefer == "gemini":
-        order[0], order[1] = order[1], order[0]
+    # The API always comes right after Antigravity Gemini.
+    order = (["gemini", "api", "claude", "agy-claude"] if prefer == "gemini"
+             else list(BACKENDS))
     if only:
         order = [b for b in order if b in only]
     return order
@@ -353,7 +565,6 @@ def chat(opts):
 
 # ---------- live progress: claudemini watch ----------
 
-LIVE = HOME / ".claudemini" / "live"
 AGY_BRAIN = HOME / ".gemini" / "antigravity-cli" / "brain"
 
 
@@ -553,25 +764,89 @@ def watch(argv):
                 if p not in sources:
                     sources[p] = Source(p, "Claude " + info["id"][:8], _claude_events)
 
+    tty = sys.stdout.isatty()
+    shown, noticed = "", set()
+
+    def out(line):
+        nonlocal shown
+        if shown:
+            sys.stdout.write("\r\x1b[2K")
+            shown = ""
+        print(line, flush=True)
+
+    def runs():
+        for f in LIVE.glob("run-*.state") if LIVE.exists() else []:
+            try:
+                d = json.loads(f.read_text())
+                if time.time() - f.stat().st_mtime > 86400:
+                    f.unlink(missing_ok=True)
+                    continue
+            except (OSError, ValueError):
+                continue
+            yield f, d
+
+    def alive(d):
+        if d["done"]:
+            return False
+        try:
+            os.kill(d["pid"], 0)
+            return True
+        except PermissionError:
+            return True
+        except OSError:
+            return False
+
+    names = {"gemini": "Gemini", "api": "Gemini (Google API)", "agy-claude": "Antigravity Claude"}
     last_beat = 0.0
     try:
         while True:
             discover()
+            active = []
+            for f, d in runs():
+                for ts, text in d["notices"]:
+                    if (f, ts) not in noticed:
+                        noticed.add((f, ts))
+                        if ts >= start - since * 60:
+                            out(f"{time.strftime('%H:%M:%S', time.localtime(ts))} ⚠️  {text}")
+                if alive(d):
+                    active.append(d)
             for src in list(sources.values()):
                 for stamp, kind, text in src.poll():
                     if kind == "tokens" and not show_tokens:
                         continue
-                    print(f"{stamp} [{src.label}] {ICONS[kind]} {text}", flush=True)
+                    out(f"{stamp} [{src.label}] {ICONS[kind]} {text}")
             now = time.time()
-            if now - last_beat >= 15:
+            tracked = {d["conversation"][:8] for d in active}
+            lines = []
+            for d in active:
+                n = int(now - d["since"])
+                extra = f" · {d['chars']:,} chars" if d["chars"] else ""
+                tail = " ".join(d["tail"].split())
+                lines.append(f"⏳ {names.get(d['backend'], d['backend'])} {d['conversation'][:8]} · step {d['step']} · "
+                             f"{d['activity']} {n // 60}m{n % 60:02d}s{extra}" + (f" · {tail[-90:]}" if tail else ""))
+            for src in sources.values():
+                idle = now - src.last
+                if not src.done and 5 <= idle < 1800 and src.label.split()[-1] not in tracked and src.steps:
+                    lines.append(f"⏳ {src.label} · working for {int(idle // 60)}m{int(idle % 60):02d}s")
+            if tty:
+                width = shutil.get_terminal_size((100, 24)).columns
+                line = "   ".join(lines)
+                # CJK and emoji take two columns; stay on one row
+                cut, cols = "", 0
+                for ch in line:
+                    cols += 2 if unicodedata.east_asian_width(ch) in "WF" else 1
+                    if cols >= width:
+                        break
+                    cut += ch
+                if cut or shown:
+                    sys.stdout.write("\r\x1b[2K" + cut)
+                    sys.stdout.flush()
+                shown = cut
+            elif lines and now - last_beat >= 10:
                 last_beat = now
-                for src in sources.values():
-                    idle = now - src.last
-                    if not src.done and 15 <= idle < 3600:
-                        print(f"{time.strftime('%H:%M:%S')} [{src.label}] ⏳ working on the next step "
-                              f"for {int(idle // 60)}m{int(idle % 60):02d}s (thinking or writing a long output)",
-                              flush=True)
-            time.sleep(1)
+                for line in lines:
+                    print(f"{time.strftime('%H:%M:%S')} {line}", flush=True)
+            time.sleep(0.5)
     except KeyboardInterrupt:
         return 0
 
@@ -665,6 +940,8 @@ def parse(argv):
 def main(argv):
     if argv[:1] == ["status"]:
         return status()
+    if argv[:1] == ["agy-shim"]:
+        return agy_shim(argv[1:])
     if argv[:1] == ["watch"]:
         return watch(argv[1:])
     if argv[:1] in (["mcp-off"], ["mcp-on"]):

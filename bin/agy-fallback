@@ -1,0 +1,5 @@
+#!/bin/bash
+# agy-fallback — stand-in for `agy`, set as AGY_CLI_PATH of the gemini-cli MCP
+# server. Runs Antigravity Gemini; when its quota is used up, repeats the call
+# with your Google API key. See `claudemini --help`.
+exec "$(dirname "$0")/claudemini" agy-shim "$@"
